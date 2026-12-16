@@ -3,6 +3,7 @@
   "id": "nem-voice",
   "name": "Nem Voice",
   "version": "1.1.0",
+  "icon": "images/icon.png",
   "description": "Reads AI agent replies aloud with Microsoft edge-tts voices. Status bar toggle, hotkeys, and Orca Settings controls (default: Andrew Neural). Bundles its own Python voice scripts.",
   "author": {
     "name": "Nemreaper"
