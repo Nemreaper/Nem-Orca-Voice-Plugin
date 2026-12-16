@@ -1,0 +1,149 @@
+{
+  "manifestVersion": 2,
+  "id": "nem-voice",
+  "name": "Nem Voice",
+  "version": "1.1.0",
+  "description": "Reads AI agent replies aloud with Microsoft edge-tts voices. Status bar toggle, hotkeys, and Orca Settings controls (default: Andrew Neural). Bundles its own Python voice scripts.",
+  "author": {
+    "name": "Nemreaper"
+  },
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "id": "nem-voice.toggle",
+        "title": "Nem Voice: Toggle Readback",
+        "when": "global"
+      },
+      {
+        "id": "nem-voice.stop",
+        "title": "Nem Voice: Stop Speaking Now",
+        "when": "global"
+      },
+      {
+        "id": "nem-voice.test",
+        "title": "Nem Voice: Test Current Voice",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "nem-voice.toggle",
+        "key": "Mod+Alt+V",
+        "when": "global"
+      },
+      {
+        "command": "nem-voice.stop",
+        "key": "Mod+Alt+X",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "nem-voice-toggle",
+        "text": "Voice: ON",
+        "icon": "play",
+        "tone": "success",
+        "alignment": "right",
+        "tooltip": "Toggle Nem Voice readback (Ctrl+Alt+V)",
+        "command": "nem-voice.toggle"
+      },
+      {
+        "id": "nem-voice-stop",
+        "text": "Stop TTS",
+        "icon": "stop",
+        "tone": "neutral",
+        "alignment": "right",
+        "tooltip": "Silence current voice playback (Ctrl+Alt+X)",
+        "command": "nem-voice.stop"
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "Enable voice readback",
+        "description": "Read final assistant replies aloud across Antigravity, Claude Code, and Codex.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "voice",
+        "title": "Voice (edge-tts Neural)",
+        "description": "Microsoft Neural voice used by speak_response.py.",
+        "type": "string",
+        "default": "en-US-AndrewNeural",
+        "enum": [
+          "en-US-AndrewNeural",
+          "en-US-AvaNeural",
+          "en-US-BrianNeural",
+          "en-US-EmmaNeural",
+          "en-US-AriaNeural",
+          "en-GB-RyanNeural",
+          "en-GB-SoniaNeural",
+          "en-AU-NatashaNeural"
+        ],
+        "enumLabels": [
+          "Andrew (US, Male — Default)",
+          "Ava (US, Female)",
+          "Brian (US, Male)",
+          "Emma (US, Female)",
+          "Aria (US, Female)",
+          "Ryan (UK, Male)",
+          "Sonia (UK, Female)",
+          "Natasha (AU, Female)"
+        ]
+      },
+      {
+        "key": "rate",
+        "title": "Speech rate",
+        "description": "Playback speed delta passed to edge-tts.",
+        "type": "string",
+        "default": "-10%",
+        "enum": [
+          "-15%",
+          "-10%",
+          "-5%",
+          "+0%",
+          "+10%",
+          "+15%",
+          "+25%",
+          "+35%"
+        ],
+        "enumLabels": [
+          "0.85x",
+          "0.9x (Default)",
+          "0.95x",
+          "1.0x (Normal)",
+          "1.1x",
+          "1.15x",
+          "1.25x",
+          "1.35x"
+        ]
+      },
+      {
+        "key": "muteBackground",
+        "title": "Mute background workers and automations",
+        "description": "Skip speaking for scheduled cron runs, subagents, observer sessions, and NO_REPLY turns.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "voiceDir",
+        "title": "Voice scripts folder",
+        "description": "Directory holding .voice-state, .voice-play.pid, voice.py, and speak_response.py. Leave empty to use the scripts bundled with this plugin.",
+        "type": "string",
+        "default": ""
+      }
+    ]
+  }
+}

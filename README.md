@@ -1,0 +1,67 @@
+# Nem Voice (Orca Plugin)
+
+![Illustrated Nem Voice cover: Orca chat reading a reply aloud, with the Nem Voice settings panel](images/cover.png)
+
+*Illustration of Nem Voice reading an Orca reply aloud, with its settings panel and status bar toggle.*
+
+Orca plugin that reads your AI agents' final replies aloud with Microsoft `edge-tts` Neural voices
+(default `en-US-AndrewNeural` at `-10%`). It adds a status bar toggle, hotkeys, and Orca Settings
+controls, and bundles the Python voice scripts in `voice/`, so it works on its own.
+
+## Requirements
+
+- Windows (the playback scripts use Windows process control).
+- Orca 1.4.300 or later.
+- Python 3 on `PATH` as `python`.
+- `edge-tts`: `pip install edge-tts`
+- `ffplay` from FFmpeg for audio playback: `winget install Gyan.FFmpeg`, or any FFmpeg build with
+  `ffplay` on `PATH`.
+
+## Install
+
+1. Clone the repo: `git clone https://github.com/Nemreaper/Nem-Orca-Voice-Plugin.git`
+2. Install it into Orca: `orca plugin install Nem-Orca-Voice-Plugin`. This is a trusted-worker
+   plugin, so Orca prints a fingerprint. Run the command again with `--approve <fingerprint>`.
+3. Run **Nem Voice: Test Current Voice** from the command palette to hear a test line.
+
+## Hook it up to your agents
+
+The plugin controls readback. The speaking itself runs from your agent's Stop hook, which calls
+`speak_response.py` after each reply. Point the hook at the voice scripts folder:
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "python \"<voice folder>/speak_response.py\"" }] }
+    ]
+  }
+}
+```
+
+That is the Claude Code form (`~/.claude/settings.json`). The same command works as a Stop hook
+for Codex and Antigravity.
+
+The bundled scripts live inside Orca's install folder for the plugin, which changes on every
+update. For a hook path that stays put, copy `voice/` to a fixed folder, set **Voice scripts
+folder** in the plugin settings to that folder, and point the hook there.
+
+## Controls
+
+- **Status bar:** Click `Voice: Andrew` / `Voice: OFF` to toggle readback. Click `Stop TTS` to cut
+  off active speech.
+- **Shortcuts:** `Ctrl+Alt+V` toggles readback. `Ctrl+Alt+X` stops active playback immediately.
+- **Settings → Plugins → Nem Voice:** Change voice (`en-US-AndrewNeural`, `Ava`, `Brian`, `Emma`,
+  `Aria`, `Ryan`, `Sonia`, `Natasha`), speech rate, background-worker muting, and the voice scripts
+  folder. Changes sync immediately to `.voice-state` in the voice scripts folder.
+- **Command line:** `python voice/voice.py [on|off|toggle|stop|status|test]`. Run
+  `python voice/voice_sample.py` to audition voices.
+
+## More Nem projects
+
+**Editor Themes:**
+- [Nem Obsidian for Orca](https://github.com/Nemreaper/Nem-Obsidian-Orca) · [Nem Obsidian for VS Code](https://github.com/Nemreaper/Nem-Obsidian-VSCode)
+
+**WoW Addons & Tools** ([Nem's Nexus Discord](https://discord.gg/jCp23AmQ6P)):
+- [Nem: DPS Alerts](https://github.com/Nemreaper/NemDpsAlerts) · [Nem: Tank Alerts](https://github.com/Nemreaper/NemTankAlerts) · [Nem: Healer Alerts](https://github.com/Nemreaper/NemHealerAlerts) · [Nem: Pet Alerts](https://github.com/Nemreaper/NemPetAlerts) · [Nem: UI Swap](https://github.com/Nemreaper/NemUISwap)
+- [Nem WoW Keybinds](https://github.com/Nemreaper/Nem-WoW-Keybinds) · [Nem Sim Coach](https://github.com/Nemreaper/Nem-Sim-Coach) · [Nem PvP Coach](https://github.com/Nemreaper/Nem-PvP-Coach) · [Nem: Blitz Caller](https://github.com/Nemreaper/Nem-Blitz-Caller)
