@@ -1,8 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "nem-voice",
+  "publisher": "nemreaper",
   "name": "Nem Voice",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "icon": "images/icon.png",
   "cover": {
     "path": "images/cover.png",
@@ -94,8 +95,8 @@
           "en-US-BrianNeural",
           "en-US-EmmaNeural",
           "en-US-AriaNeural",
-          "en-GB-RyanNeural",
-          "en-GB-SoniaNeural",
+          "en-GB-ThomasNeural",
+          "en-GB-LibbyNeural",
           "en-AU-NatashaNeural"
         ],
         "enumLabels": [
@@ -104,8 +105,8 @@
           "Brian (US, Male)",
           "Emma (US, Female)",
           "Aria (US, Female)",
-          "Ryan (UK, Male)",
-          "Sonia (UK, Female)",
+          "Thomas (UK, Male)",
+          "Libby (UK, Female)",
           "Natasha (AU, Female)"
         ]
       },
@@ -146,7 +147,7 @@
       {
         "key": "voiceDir",
         "title": "Voice scripts folder",
-        "description": "Directory holding .voice-state, .voice-play.pid, voice.py, and speak_response.py. Leave empty to use the scripts bundled with this plugin.",
+        "description": "Directory containing voice.py and speak_response.py. Leave empty to use the bundled scripts (storing runtime state in %LOCALAPPDATA%/NemVoice on Windows); set an external folder outside the plugin to store state beside those scripts.",
         "type": "string",
         "default": ""
       }

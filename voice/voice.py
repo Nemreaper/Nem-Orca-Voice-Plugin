@@ -4,20 +4,32 @@
 Usage:
   voice.py [on|off|toggle|stop|status|test]
   voice.py voice <edge-tts-voice-name>   (e.g. en-US-AndrewNeural)
-  voice.py rate <delta>                  (e.g. +15%, +0%, +25%)
+  voice.py rate <delta>                  (e.g. -10%, +0%, +15%)
   voice.py mute-bg <on|off>              (mute background workers/automations)
 """
 import sys
 import pathlib
 
+sys.dont_write_bytecode = True
+
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 
 import speak_response as sr
 
 
-def main():
-    args = sys.argv[1:]
+def short_voice_label(voice):
+    last = (voice or sr.DEFAULT_VOICE).split("-")[-1]
+    for suffix in ("MultilingualNeural", "Neural"):
+        if last.endswith(suffix):
+            last = last[: -len(suffix)]
+            break
+    return last or "Voice"
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
     cmd = args[0].lower() if args else "toggle"
     state = sr.load_state()
 
@@ -43,11 +55,23 @@ def main():
         sr.stop_previous()
         print("Stopped current voice playback.")
     elif cmd == "voice" and len(args) >= 2:
-        state["voice"] = args[1]
+        resolved = sr.resolve_voice(args[1])
+        state["voice"] = resolved
         sr.save_state(state)
-        print(f"Voice set to {state['voice']}")
+        if resolved != args[1]:
+            print(f"Voice set to {resolved} (aliased from {args[1]})")
+        else:
+            print(f"Voice set to {resolved}")
     elif cmd == "rate" and len(args) >= 2:
-        state["rate"] = args[1]
+        candidate = args[1].strip()
+        if not sr.is_valid_rate(candidate):
+            print(
+                f"ERROR: Invalid speech rate {args[1]!r}. "
+                "Expected format like -10%, +0%, or +15% (^[+-]\\d+%$).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        state["rate"] = candidate
         sr.save_state(state)
         print(f"Speech rate set to {state['rate']}")
     elif cmd == "mute-bg" and len(args) >= 2:
@@ -56,23 +80,25 @@ def main():
         sr.save_state(state)
         print(f"Mute background workers/automations: {'ON' if val else 'OFF'}")
     elif cmd == "test":
-        ffp = sr.find_ffplay()
-        if not ffp:
-            print("ERROR: ffplay.exe not found.")
-            sys.exit(1)
-        sr.spawn_worker(
-            "Andrew voice online. Orca readback is ready.",
-            voice=state.get("voice"),
-            rate=state.get("rate"),
+        active_voice = sr.resolve_voice(state.get("voice") or sr.DEFAULT_VOICE)
+        active_rate = sr.sanitize_rate(state.get("rate") or sr.DEFAULT_RATE)
+        voice_label = short_voice_label(active_voice)
+        rc, msg = sr.run_foreground_test(
+            f"{voice_label} voice online. Orca readback is ready.",
+            voice=active_voice,
+            rate=active_rate,
         )
-        print(f"Playing test line with {state['voice']} @ {state['rate']} via {ffp}")
+        if rc != 0:
+            sys.exit(rc)
+        print(msg)
     elif cmd == "status":
         ffp = sr.find_ffplay()
         print(
             f"Voice output: {'ON' if state.get('enabled') else 'OFF'} | "
             f"voice={state.get('voice')} | rate={state.get('rate')} | "
             f"mute_bg={'ON' if state.get('mute_background', True) else 'OFF'} | "
-            f"ffplay={'OK' if ffp else 'MISSING'}"
+            f"ffplay={'OK' if ffp else 'MISSING'} | "
+            f"state_dir={sr.STATE_DIR}"
         )
     else:
         print(

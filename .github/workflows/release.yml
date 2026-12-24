@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-main
   cancel-in-progress: false
 
 jobs:
@@ -29,6 +29,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
 
       - name: Validate manifest and tag version
         id: meta
@@ -43,7 +45,7 @@ jobs:
           manifest_path = pathlib.Path("orca-plugin.json")
           manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-          for field in ("id", "name", "version", "icon", "license", "main", "execution"):
+          for field in ("id", "publisher", "name", "version", "icon", "license", "main", "execution"):
               val = manifest.get(field)
               if not isinstance(val, str) or not val.strip():
                   raise SystemExit(f"Missing or invalid required orca-plugin.json field: {field}")
@@ -56,15 +58,16 @@ jobs:
               if not pathlib.Path(rel).is_file():
                   raise SystemExit(f"Manifest references missing file: {rel}")
 
+          semver_re = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
           version = manifest["version"].strip()
-          if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version):
+          if not re.fullmatch(semver_re, version):
               raise SystemExit(f"Invalid SemVer version in orca-plugin.json: {version!r}")
 
           ref_type = os.environ.get("GITHUB_REF_TYPE", "")
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
           if ref_type == "tag":
-              if not ref_name.startswith("v"):
-                  raise SystemExit(f"Tag '{ref_name}' must start with 'v'")
+              if not re.fullmatch(rf"^v{semver_re}$", ref_name):
+                  raise SystemExit(f"Invalid SemVer release tag: {ref_name!r}")
               tag_version = ref_name[1:]
               if tag_version != version:
                   raise SystemExit(
@@ -93,7 +96,6 @@ jobs:
           import pathlib
           import zipfile
 
-          root_prefix = "Nem-Orca-Voice-Plugin"
           zip_path = pathlib.Path(os.environ["ZIP_PATH"])
 
           files = [
@@ -112,7 +114,14 @@ jobs:
                   files.append(src)
 
           for py in sorted(pathlib.Path("voice").iterdir()):
-              if py.is_file() and py.suffix == ".py" and not py.name.startswith("."):
+              if (
+                  py.is_file()
+                  and py.suffix == ".py"
+                  and not py.name.startswith(".")
+                  and not py.name.startswith("test_")
+                  and not py.name.endswith("_test.py")
+                  and py.name != "__init__.py"
+              ):
                   files.append(py)
 
           missing_src = [str(p) for p in files if not p.is_file()]
@@ -124,20 +133,19 @@ jobs:
 
           with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
               for rel in sorted(files, key=lambda p: p.as_posix()):
-                  arcname = f"{root_prefix}/{rel.as_posix()}"
-                  zf.write(rel, arcname=arcname)
+                  zf.write(rel, arcname=rel.as_posix())
 
           required = {
-              f"{root_prefix}/orca-plugin.json",
-              f"{root_prefix}/README.md",
-              f"{root_prefix}/CHANGELOG.md",
-              f"{root_prefix}/LICENSE",
-              f"{root_prefix}/images/icon.png",
-              f"{root_prefix}/images/cover.png",
-              f"{root_prefix}/src/worker.ts",
-              f"{root_prefix}/voice/speak_response.py",
-              f"{root_prefix}/voice/voice.py",
-              f"{root_prefix}/voice/voice_sample.py",
+              "orca-plugin.json",
+              "README.md",
+              "CHANGELOG.md",
+              "LICENSE",
+              "images/icon.png",
+              "images/cover.png",
+              "src/worker.ts",
+              "voice/speak_response.py",
+              "voice/voice.py",
+              "voice/voice_sample.py",
           }
           forbidden_segments = {
               ".git",
@@ -149,8 +157,10 @@ jobs:
               "node_modules",
               "__pycache__",
               "dist",
+              "scripts",
           }
           forbidden_names = {
+              "orca-catalog.json",
               "AGENTS.md",
               "CLAUDE.md",
               ".gitattributes",
@@ -158,8 +168,12 @@ jobs:
               "tsconfig.json",
               ".voice-state",
               ".voice-state.tmp",
+              ".voice-last-hash",
               ".voice-play.pid",
+              ".voice-worker.pid",
               ".voice-last-error.log",
+              ".voice.lock",
+              "__init__.py",
           }
 
           with zipfile.ZipFile(zip_path, "r") as zf:
@@ -176,7 +190,13 @@ jobs:
           leaked = []
           for name in names:
               parts = pathlib.PurePosixPath(name).parts
-              if any(seg in forbidden_segments for seg in parts) or parts[-1] in forbidden_names or parts[-1].endswith(".test.ts"):
+              if (
+                  any(seg in forbidden_segments for seg in parts)
+                  or parts[-1] in forbidden_names
+                  or parts[-1].endswith(".test.ts")
+                  or parts[-1].startswith("test_")
+                  or parts[-1].endswith("_test.py")
+              ):
                   leaked.append(name)
           if leaked:
               raise SystemExit(f"Release ZIP contains forbidden dev/runtime files: {leaked}")
@@ -221,11 +241,65 @@ jobs:
             exit 0
           fi
           TAG="$GITHUB_REF_NAME"
+          EXTRA_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
           if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "$TAG" "$ZIP_PATH" "$CHECKSUMS_PATH" --clobber --repo "${GITHUB_REPOSITORY}"
+            if [[ "$TAG" == *-* ]]; then
+              gh release edit "$TAG" --prerelease --repo "${GITHUB_REPOSITORY}"
+            fi
           else
             gh release create "$TAG" "$ZIP_PATH" "$CHECKSUMS_PATH" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Nem Voice ${TAG}" \
-              --generate-notes
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
           fi
+
+      - name: Update orca-catalog.json on tag release
+        if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            echo "::notice::Dry run enabled; skipping orca-catalog.json update."
+            exit 0
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [[ "${GITHUB_REF_NAME:-}" != v* ]]; then
+            echo "::notice::Workflow was not triggered on a v* tag; skipping orca-catalog.json update."
+            exit 0
+          fi
+          if [[ "${GITHUB_REF_NAME:-}" == *-* ]]; then
+            echo "::notice::Prerelease tag ${GITHUB_REF_NAME}; skipping main orca-catalog.json update."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          MAX_ATTEMPTS=5
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            git checkout -B main origin/main
+            python3 scripts/update_orca_catalog.py --ref "$GITHUB_REF_NAME"
+            python3 scripts/update_orca_catalog.py --validate-only --ref "$GITHUB_REF_NAME"
+            if command -v orca >/dev/null 2>&1; then
+              orca plugin validate orca-catalog.json
+            fi
+            if [ -z "$(git status --porcelain -- orca-catalog.json)" ]; then
+              echo "orca-catalog.json is already up to date for ${GITHUB_REF_NAME}."
+              exit 0
+            fi
+            git add orca-catalog.json
+            git commit -m "chore(catalog): sync orca-catalog.json for ${GITHUB_REF_NAME}"
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            if [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+              echo "::warning::Catalog push raced on main (attempt ${attempt}/${MAX_ATTEMPTS}); retrying..."
+              sleep "$attempt"
+            fi
+          done
+          echo "::error::Failed to push orca-catalog.json to main after ${MAX_ATTEMPTS} attempts."
+          exit 1

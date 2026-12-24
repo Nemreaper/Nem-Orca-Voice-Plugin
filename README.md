@@ -24,6 +24,16 @@ controls, and bundles the Python voice scripts in `voice/`, so it works on its o
    plugin, so Orca prints a fingerprint. Run the command again with `--approve <fingerprint>`.
 3. Run **Nem Voice: Test Current Voice** from the command palette to hear a test line.
 
+### Upgrading from `local.nem-voice`
+
+Earlier local installs (before `"publisher": "nemreaper"` was added) registered under the plugin ID
+`local.nem-voice`. Current installs register as `nemreaper.nem-voice`. Because Orca treats them as
+separate plugin IDs, settings and trust approvals do not migrate automatically:
+
+1. Uninstall the legacy local ID: `orca plugin uninstall local.nem-voice`
+2. Install `nemreaper.nem-voice` and approve the new trusted-worker fingerprint when prompted.
+3. Re-apply any custom voice, rate, or scripts-folder settings in **Settings → Plugins → Nem Voice**.
+
 ## Hook it up to your agents
 
 The plugin controls readback. The speaking itself runs from your agent's Stop hook, which calls
@@ -33,7 +43,7 @@ The plugin controls readback. The speaking itself runs from your agent's Stop ho
 {
   "hooks": {
     "Stop": [
-      { "hooks": [{ "type": "command", "command": "python \"<voice folder>/speak_response.py\"" }] }
+      { "hooks": [{ "type": "command", "command": "python -B \"<voice folder>/speak_response.py\"" }] }
     ]
   }
 }
@@ -43,8 +53,13 @@ That is the Claude Code form (`~/.claude/settings.json`). The same command works
 for Codex and Antigravity.
 
 The bundled scripts live inside Orca's install folder for the plugin, which changes on every
-update. For a hook path that stays put, copy `voice/` to a fixed folder, set **Voice scripts
-folder** in the plugin settings to that folder, and point the hook there.
+update. When using the bundled scripts (empty **Voice scripts folder**), runtime state
+(`.voice-state`, PID files, lockfile, and error log) is stored outside the plugin in your per-user
+state directory (`%LOCALAPPDATA%\NemVoice` on Windows, `~/Library/Application Support/NemVoice` on
+macOS, `$XDG_STATE_HOME/NemVoice` or `~/.local/state/NemVoice` on Linux; overridable with
+`NEM_VOICE_STATE_DIR`) so the plugin tree is never modified. For a hook path that stays put, copy
+`voice/` to a fixed folder outside the plugin, set **Voice scripts folder** in the plugin settings
+to that external folder (state then lives beside those external scripts), and point the hook there.
 
 ## Controls
 
@@ -52,10 +67,10 @@ folder** in the plugin settings to that folder, and point the hook there.
   off active speech.
 - **Shortcuts:** `Ctrl+Alt+V` toggles readback. `Ctrl+Alt+X` stops active playback immediately.
 - **Settings → Plugins → Nem Voice:** Change voice (`en-US-AndrewNeural`, `Ava`, `Brian`, `Emma`,
-  `Aria`, `Ryan`, `Sonia`, `Natasha`), speech rate, background-worker muting, and the voice scripts
-  folder. Changes sync immediately to `.voice-state` in the voice scripts folder.
-- **Command line:** `python voice/voice.py [on|off|toggle|stop|status|test]`. Run
-  `python voice/voice_sample.py` to audition voices.
+  `Aria`, `Thomas`, `Libby`, `Natasha`), speech rate, background-worker muting, and the voice scripts
+  folder. Changes sync immediately to `.voice-state` in your per-user state directory.
+- **Command line:** `python -B voice/voice.py [on|off|toggle|stop|status|test]`. Run
+  `python -B voice/voice_sample.py` to audition voices.
 
 ## More Nem projects
 
