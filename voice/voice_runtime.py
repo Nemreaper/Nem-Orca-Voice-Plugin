@@ -57,6 +57,28 @@ def is_windows():
     return os.name == "nt"
 
 
+CREATE_NO_WINDOW = 0x08000000
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+STARTF_USESHOWWINDOW = 0x00000001
+SW_HIDE = 0
+
+
+def windows_hidden_subprocess_kwargs(*, extra_creationflags=0):
+    """Return Windows subprocess kwargs that suppress console windows on nt; {} elsewhere."""
+    if not is_windows():
+        return {}
+    kwargs = {
+        "creationflags": CREATE_NO_WINDOW | int(extra_creationflags),
+    }
+    startupinfo_cls = getattr(subprocess, "STARTUPINFO", None)
+    if startupinfo_cls is not None:
+        startupinfo = startupinfo_cls()
+        startupinfo.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", STARTF_USESHOWWINDOW)
+        startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", SW_HIDE)
+        kwargs["startupinfo"] = startupinfo
+    return kwargs
+
+
 def is_valid_rate(rate):
     """Return True if rate matches ^[+-]\\d+%$ (e.g. -5%, +0%, +15%)."""
     return isinstance(rate, str) and bool(RATE_RE.fullmatch(rate.strip()))
@@ -796,6 +818,7 @@ class ProcessController:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5,
+                    **windows_hidden_subprocess_kwargs(),
                 )
                 return True
             except Exception:

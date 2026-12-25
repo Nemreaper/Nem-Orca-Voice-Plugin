@@ -366,9 +366,11 @@ export async function writeVoiceState(
 
 export class SubprocessRunner {
   private readonly defaultMaxOutputBytes: number
+  private readonly spawnFn: typeof spawn
 
-  constructor(options?: { maxOutputBytes?: number }) {
+  constructor(options?: { maxOutputBytes?: number; spawnFn?: typeof spawn }) {
     this.defaultMaxOutputBytes = Math.max(64, options?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES)
+    this.spawnFn = options?.spawnFn ?? spawn
   }
 
   run(cmd: string, args: string[], options?: SubprocessRunOptions): Promise<SubprocessResult> {
@@ -443,8 +445,9 @@ export class SubprocessRunner {
 
       let child: ReturnType<typeof spawn>
       try {
-        child = spawn(cmd, args, {
+        child = this.spawnFn(cmd, args, {
           stdio: ['ignore', 'pipe', 'pipe'],
+          shell: false,
           windowsHide: true,
           env
         })

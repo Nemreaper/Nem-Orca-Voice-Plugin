@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.1 — December 25, 2026
+
+- Hardened Windows subprocess launching across the voice pipeline to eliminate console/terminal window flashes via a shared `windows_hidden_subprocess_kwargs()` helper (`CREATE_NO_WINDOW` plus `STARTUPINFO` `STARTF_USESHOWWINDOW` / `SW_HIDE`):
+  - Suppressed console windows on `taskkill` invocations in both `voice/speak_response.py` and `voice/voice_runtime.py`.
+  - Removed the conflicting `DETACHED_PROCESS` flag from `spawn_worker()` in `voice/speak_response.py`, using `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` with hidden `STARTUPINFO`.
+  - Added hidden `STARTUPINFO` defense-in-depth alongside `CREATE_NO_WINDOW` on every per-sentence `ffplay` spawn in `voice/voice_playback.py`, preserving `en-US-AndrewNeural` at `-5%` (`0.95x`) and stop/cancellation semantics.
+- Made `shell: false` explicit alongside `windowsHide: true` in `src/worker.ts` (`SubprocessRunner.run`) and added unit tests covering hidden spawn flags in both TypeScript and Python.
+- Aligned `README.md` CLI usage, shortcut, and state-directory documentation and `AGENTS.md` layout notes.
+
 ## v1.2.0 — December 24, 2026
 
 - Standardized the default speech rate to `-5%` (`0.95x`) on `en-US-AndrewNeural` consistently across the plugin manifest, worker, bundled scripts, audition tool, and Hub voice scripts.

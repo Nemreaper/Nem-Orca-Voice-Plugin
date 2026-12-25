@@ -215,9 +215,8 @@ def play_buffer_sync(
         "stdin": subprocess.PIPE,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
+        **vr.windows_hidden_subprocess_kwargs(),
     }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
 
     launcher = subprocess.Popen if popen_fn is None else popen_fn
 

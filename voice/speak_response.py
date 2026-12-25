@@ -151,6 +151,7 @@ def _build_runtime():
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5,
+                    **vr.windows_hidden_subprocess_kwargs(),
                 )
                 return True
             except Exception:
@@ -363,10 +364,11 @@ def spawn_worker(prose, voice=None, rate=None, *, store=None):
         "env": env,
     }
     if _is_windows():
-        DETACHED = 0x00000008
-        NEW_GROUP = 0x00000200
-        NO_WINDOW = 0x08000000
-        popen_kwargs["creationflags"] = DETACHED | NEW_GROUP | NO_WINDOW
+        popen_kwargs.update(
+            vr.windows_hidden_subprocess_kwargs(
+                extra_creationflags=vr.CREATE_NEW_PROCESS_GROUP
+            )
+        )
     else:
         popen_kwargs["start_new_session"] = True
 
