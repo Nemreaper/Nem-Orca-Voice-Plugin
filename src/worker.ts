@@ -1,21 +1,11 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-  writeSync
-} from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { OrcaWorkerApi } from 'orca/worker'
+import type { CommandContext, Disposable, OrcaWorkerApi } from 'orca/worker'
 
 export type VoiceState = {
   enabled: boolean
@@ -30,33 +20,81 @@ export type VoiceStateReadResult = {
   readable: boolean
 }
 
-export type PidRecord = {
-  pid: number
-  created_at: string
-  image: string
-  token: string
+export type WriteVoiceStateOptions = {
+  retries?: number
+  retryDelayMs?: number
+  renameFn?: (src: string, dst: string) => Promise<void>
 }
 
-export type ProcessInfo = {
-  pid: number
-  created_at: string
-  image: string
+export type SubprocessRunOptions = {
+  timeoutMs?: number
+  stateDir?: string
+  signal?: AbortSignal
+  env?: NodeJS.ProcessEnv
+  maxOutputBytes?: number
 }
 
-export type ProcessQueryStatus =
-  | { status: 'alive'; info: ProcessInfo }
-  | { status: 'not_found' }
-  | { status: 'indeterminate'; reason: string }
+export type SubprocessResult = {
+  ok: boolean
+  code: number | null
+  stdout: string
+  stderr: string
+  timedOut?: boolean
+  aborted?: boolean
+  spawnErrorCode?: string
+  error?: string
+}
 
-export type StopPlaybackDeps = {
-  getProcessInfo?: (pid: number) => Promise<ProcessInfo | null>
-  queryProcessStatus?: (pid: number) => Promise<ProcessQueryStatus>
-  killProcess?: (pid: number) => Promise<boolean>
-  waitForExit?: (
-    pid: number,
-    expectedCreatedAt: string,
-    queryStatus: (pid: number) => Promise<ProcessQueryStatus>
-  ) => Promise<boolean>
+export type StopOutcomeKind =
+  | 'stopped'
+  | 'not_running'
+  | 'indeterminate'
+  | 'still_running'
+  | 'kill_failed'
+  | 'lock_timeout'
+  | 'missing_python'
+  | 'missing_script'
+  | 'legacy_script'
+  | 'aborted'
+  | 'error'
+
+export type StopPlaybackResult = {
+  ok: boolean
+  stopped: boolean
+  kind: StopOutcomeKind
+  message: string
+  lockAcquired?: boolean
+  workerStatus?: string
+  playerStatus?: string
+}
+
+export type VoiceTestResult = {
+  ok: boolean
+  kind: 'ok' | 'missing_python' | 'missing_script' | 'aborted' | 'timeout' | 'error'
+  code: number | null
+  stdout: string
+  stderr: string
+  message: string
+  error?: string
+}
+
+export type VoiceControlAdapter = {
+  stop(options: {
+    voiceDir: string
+    stateDir: string
+    signal?: AbortSignal
+    timeoutMs?: number
+  }): Promise<StopPlaybackResult>
+  testVoice(options: {
+    voiceDir: string
+    stateDir: string
+    signal?: AbortSignal
+    timeoutMs?: number
+  }): Promise<VoiceTestResult>
+}
+
+export type VoicePluginControllerOptions = {
+  writeStateFn?: (stateDir: string, state: VoiceState) => Promise<void>
 }
 
 // Bundled voice scripts ship in <plugin root>/voice. Orca imports this worker from the
@@ -65,7 +103,7 @@ export const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..'
 export const BUNDLED_VOICE_DIR = join(PLUGIN_ROOT, 'voice')
 
 export const DEFAULT_VOICE = 'en-US-AndrewNeural'
-export const DEFAULT_RATE = '-10%'
+export const DEFAULT_RATE = '-5%'
 export const RATE_RE = /^[+-]\d+%$/
 
 // Replaced/deprecated edge-tts voice IDs mapped to active Neural equivalents.
@@ -74,18 +112,64 @@ export const VOICE_ALIASES: Record<string, string> = {
   'en-GB-SoniaNeural': 'en-GB-LibbyNeural'
 }
 
-export const WORKER_ALLOWED_IMAGES = new Set(['python', 'pythonw', 'python3', 'py'])
-export const PLAYER_ALLOWED_IMAGES = new Set(['ffplay'])
-
-const LOCK_TIMEOUT_MS = 3_000
-const LOCK_STALE_MS = 10_000
-const KILL_WAIT_TIMEOUT_MS = 2_000
-
 const DEFAULT_STATE: VoiceState = {
   enabled: true,
   voice: DEFAULT_VOICE,
   rate: DEFAULT_RATE,
   mute_background: true
+}
+
+const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+export function expandHomePath(rawPath: string, home: string = homedir()): string {
+  const trimmed = rawPath.trim()
+  if (trimmed === '~') return home
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(home, trimmed.slice(2))
+  }
+  return trimmed
+}
+
+function readNemVoiceManifest(manifestPath: string): Record<string, unknown> | null {
+  if (!existsSync(manifestPath)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).id === 'nem-voice'
+    ) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+/**
+ * Match Python's is_bundled_plugin_dir identically:
+ * - True if candidate itself contains a nem-voice orca-plugin.json.
+ * - True if candidate is a 'voice' directory whose parent contains a nem-voice
+ *   orca-plugin.json whose declared main entrypoint exists on disk.
+ * - False for external folders even if their parent happens to contain an unrelated orca-plugin.json.
+ */
+export function isBundledPluginDir(candidate: string): boolean {
+  const base = resolve(candidate)
+  if (readNemVoiceManifest(join(base, 'orca-plugin.json'))) {
+    return true
+  }
+  if (basename(base).toLowerCase() === 'voice') {
+    const parent = dirname(base)
+    const manifest = readNemVoiceManifest(join(parent, 'orca-plugin.json'))
+    const mainRel = typeof manifest?.main === 'string' ? manifest.main.trim() : ''
+    if (mainRel && existsSync(join(parent, mainRel))) {
+      return true
+    }
+  }
+  return false
 }
 
 export function resolveStateDir(
@@ -94,7 +178,7 @@ export function resolveStateDir(
   home: string = homedir()
 ): string {
   const override = env.NEM_VOICE_STATE_DIR?.trim()
-  if (override) return override
+  if (override) return expandHomePath(override, home)
 
   if (platform === 'win32') {
     const localApp = env.LOCALAPPDATA?.trim()
@@ -125,13 +209,10 @@ export function isPathInside(
 }
 
 /**
- * Resolve where runtime state, pidfiles, and lockfile live:
- * - If voiceDir is explicitly configured OUTSIDE the plugin root (e.g. a Hub or
- *   standalone scripts folder), keep state beside those external scripts so
- *   existing Stop hooks remain compatible.
- * - If voiceDir is empty or points inside the plugin root (bundled install),
- *   redirect state to the per-user state directory (%LOCALAPPDATA%/NemVoice) so
- *   the plugin tree is never mutated.
+ * Resolve runtime state directory with locked precedence identical to Python:
+ * 1. NEM_VOICE_STATE_DIR always wins (even over an external voiceDir), with '~' expanded.
+ * 2. Explicit external voiceDir outside a Nem Voice plugin bundle stores state beside those scripts.
+ * 3. Empty or bundled plugin voiceDir uses the per-user state directory so the plugin tree stays immutable.
  */
 export function resolveEffectiveStateDir(
   voiceDir: string,
@@ -140,8 +221,15 @@ export function resolveEffectiveStateDir(
   home: string = homedir(),
   pluginRoot: string = PLUGIN_ROOT
 ): string {
+  const override = env.NEM_VOICE_STATE_DIR?.trim()
+  if (override) return expandHomePath(override, home)
+
   const configured = voiceDir.trim()
-  if (configured && !isPathInside(configured, pluginRoot, platform)) {
+  if (
+    configured &&
+    !isPathInside(configured, pluginRoot, platform) &&
+    !isBundledPluginDir(configured)
+  ) {
     return resolve(configured)
   }
   return resolveStateDir(env, platform, home)
@@ -162,38 +250,18 @@ export function resolveVoice(voice: unknown): string {
   return VOICE_ALIASES[trimmed] ?? trimmed
 }
 
-export function normalizeImageName(name: string): string {
-  const trimmed = name.trim()
-  if (!trimmed) return ''
-  const base = trimmed.replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? ''
-  return base.endsWith('.exe') ? base.slice(0, -4) : base
+export function shortVoiceLabel(voice: string): string {
+  const resolved = resolveVoice(voice)
+  const last = resolved.split('-').pop() ?? resolved
+  return last.replace(/(?:Multilingual)?Neural$/i, '')
 }
 
 function statePath(stateDir: string): string {
   return join(stateDir, '.voice-state')
 }
 
-function pidPath(stateDir: string): string {
-  return join(stateDir, '.voice-play.pid')
-}
-
-function workerPidPath(stateDir: string): string {
-  return join(stateDir, '.voice-worker.pid')
-}
-
-function lockPath(stateDir: string): string {
-  return join(stateDir, '.voice.lock')
-}
-
 function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-function sleepSync(ms: number): void {
-  const end = Date.now() + ms
-  while (Date.now() < end) {
-    // brief spin for transient Windows replace races
-  }
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms))
 }
 
 function mergeVoiceState(raw: unknown): VoiceState {
@@ -212,7 +280,10 @@ function mergeVoiceState(raw: unknown): VoiceState {
   return merged
 }
 
-export function readVoiceStateStrict(stateDir: string, retries = 4): VoiceStateReadResult {
+export async function readVoiceStateStrict(
+  stateDir: string,
+  retries = 4
+): Promise<VoiceStateReadResult> {
   const target = statePath(stateDir)
   if (!existsSync(target)) {
     return { state: { ...DEFAULT_STATE }, exists: false, readable: true }
@@ -220,7 +291,7 @@ export function readVoiceStateStrict(stateDir: string, retries = 4): VoiceStateR
 
   for (let attempt = 0; attempt < Math.max(1, retries); attempt++) {
     try {
-      const parsed = JSON.parse(readFileSync(target, 'utf8')) as unknown
+      const parsed = JSON.parse(await readFile(target, 'utf8')) as unknown
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return { state: mergeVoiceState(parsed), exists: true, readable: true }
       }
@@ -230,7 +301,7 @@ export function readVoiceStateStrict(stateDir: string, retries = 4): VoiceStateR
       }
     }
     if (attempt + 1 < retries) {
-      sleepSync(20)
+      await sleepMs(20)
     }
   }
 
@@ -242,12 +313,17 @@ export function readVoiceStateStrict(stateDir: string, retries = 4): VoiceStateR
   }
 }
 
-export function readVoiceState(stateDir: string): VoiceState {
-  return readVoiceStateStrict(stateDir).state
+export async function readVoiceState(stateDir: string): Promise<VoiceState> {
+  const res = await readVoiceStateStrict(stateDir)
+  return res.state
 }
 
-export function writeVoiceState(stateDir: string, state: VoiceState): void {
-  mkdirSync(stateDir, { recursive: true })
+export async function writeVoiceState(
+  stateDir: string,
+  state: VoiceState,
+  options?: WriteVoiceStateOptions
+): Promise<void> {
+  await mkdir(stateDir, { recursive: true })
   const target = statePath(stateDir)
   const sanitized: VoiceState = {
     enabled: Boolean(state.enabled),
@@ -257,553 +333,558 @@ export function writeVoiceState(stateDir: string, state: VoiceState): void {
   }
   const tmp = `${target}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
   const payload = `${JSON.stringify(sanitized, null, 2)}\n`
+  const maxAttempts = Math.max(1, options?.retries ?? 6)
+  const baseDelay = Math.max(1, options?.retryDelayMs ?? 20)
+  const renameOp = options?.renameFn ?? rename
+
+  await writeFile(tmp, payload, 'utf8')
+  let lastError: unknown
   try {
-    writeFileSync(tmp, payload, 'utf8')
-    renameSync(tmp, target)
-  } catch {
-    try {
-      unlinkSync(tmp)
-    } catch {
-      // ignore cleanup error
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        await renameOp(tmp, target)
+        return
+      } catch (err: unknown) {
+        lastError = err
+        const code = (err as NodeJS.ErrnoException | undefined)?.code
+        if (!code || !RETRYABLE_RENAME_CODES.has(code) || attempt + 1 >= maxAttempts) {
+          throw err
+        }
+        await sleepMs(baseDelay * (attempt + 1))
+      }
     }
-    writeFileSync(target, payload, 'utf8')
+    throw lastError
+  } catch (err) {
+    try {
+      await unlink(tmp)
+    } catch {
+      // ignore temp cleanup failure
+    }
+    throw err
   }
 }
 
-export async function withVoiceLock<T>(
-  stateDir: string,
-  fn: () => Promise<T>,
-  timeoutMs = LOCK_TIMEOUT_MS,
-  staleMs = LOCK_STALE_MS
-): Promise<T> {
-  mkdirSync(stateDir, { recursive: true })
-  const lf = lockPath(stateDir)
-  const owner = `${process.pid}-${randomBytes(6).toString('hex')}`
-  let acquired = false
-  const deadline = Date.now() + Math.max(50, timeoutMs)
+export class SubprocessRunner {
+  private readonly defaultMaxOutputBytes: number
 
-  while (true) {
-    try {
-      const fd = openSync(lf, 'wx')
-      try {
-        const payload = JSON.stringify({
-          pid: process.pid,
-          owner,
-          created_at_ms: Date.now()
-        })
-        writeSync(fd, payload, undefined, 'utf8')
-      } finally {
-        closeSync(fd)
-      }
-      acquired = true
-      break
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code
-      if (code === 'EEXIST') {
-        let isStale = false
-        try {
-          const st = statSync(lf)
-          if (Date.now() - st.mtimeMs >= staleMs) {
-            isStale = true
-          }
-        } catch {
-          // lock disappeared
-          continue
-        }
-        if (isStale) {
-          try {
-            unlinkSync(lf)
-          } catch {
-            // another process beat us to it
-          }
-          continue
-        }
-        if (Date.now() >= deadline) {
-          break
-        }
-        await sleepMs(25)
-      } else {
-        break
-      }
-    }
+  constructor(options?: { maxOutputBytes?: number }) {
+    this.defaultMaxOutputBytes = Math.max(64, options?.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES)
   }
 
-  try {
-    return await fn()
-  } finally {
-    if (acquired) {
-      try {
-        const raw = JSON.parse(readFileSync(lf, 'utf8')) as { owner?: string }
-        if (raw?.owner === owner) {
-          unlinkSync(lf)
+  run(cmd: string, args: string[], options?: SubprocessRunOptions): Promise<SubprocessResult> {
+    const timeoutMs = options?.timeoutMs ?? 10_000
+    const maxBytes = Math.max(64, options?.maxOutputBytes ?? this.defaultMaxOutputBytes)
+    const signal = options?.signal
+
+    if (signal?.aborted) {
+      return Promise.resolve({
+        ok: false,
+        code: null,
+        stdout: '',
+        stderr: '',
+        aborted: true,
+        error: 'Aborted'
+      })
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...options?.env,
+      PYTHONDONTWRITEBYTECODE: '1'
+    }
+    if (options?.stateDir) {
+      env.NEM_VOICE_STATE_DIR = options.stateDir
+    }
+
+    return new Promise((resolvePromise) => {
+      let stdout = ''
+      let stderr = ''
+      let stdoutBytes = 0
+      let stderrBytes = 0
+      let stdoutTruncated = false
+      let stderrTruncated = false
+      let settled = false
+
+      const appendBounded = (
+        chunk: Buffer | string,
+        current: string,
+        usedBytes: number,
+        truncated: boolean
+      ): { text: string; bytes: number; truncated: boolean } => {
+        if (truncated) return { text: current, bytes: usedBytes, truncated: true }
+        const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+        const remaining = maxBytes - usedBytes
+        if (remaining <= 0) {
+          return { text: `${current}\n...[truncated]`, bytes: maxBytes, truncated: true }
         }
-      } catch {
+        if (buf.length <= remaining) {
+          return {
+            text: current + buf.toString('utf8'),
+            bytes: usedBytes + buf.length,
+            truncated: false
+          }
+        }
+        return {
+          text: `${current}${buf.subarray(0, remaining).toString('utf8')}\n...[truncated]`,
+          bytes: maxBytes,
+          truncated: true
+        }
+      }
+
+      const finish = (result: SubprocessResult): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort)
+        }
+        resolvePromise(result)
+      }
+
+      let child: ReturnType<typeof spawn>
+      try {
+        child = spawn(cmd, args, {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+          env
+        })
+      } catch (err: unknown) {
+        const errno = (err as NodeJS.ErrnoException | undefined)?.code
+        finish({
+          ok: false,
+          code: null,
+          stdout: '',
+          stderr: '',
+          spawnErrorCode: errno,
+          error: err instanceof Error ? err.message : String(err)
+        })
+        return
+      }
+
+      const killChild = (): void => {
         try {
-          unlinkSync(lf)
+          child.kill()
         } catch {
           // ignore
         }
       }
-    }
+
+      const onAbort = (): void => {
+        killChild()
+        finish({
+          ok: false,
+          code: null,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          aborted: true,
+          error: 'Aborted'
+        })
+      }
+
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+
+      const timer = setTimeout(() => {
+        killChild()
+        finish({
+          ok: false,
+          code: null,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          timedOut: true,
+          error: `Timed out after ${timeoutMs}ms`
+        })
+      }, timeoutMs)
+
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        const next = appendBounded(chunk, stdout, stdoutBytes, stdoutTruncated)
+        stdout = next.text
+        stdoutBytes = next.bytes
+        stdoutTruncated = next.truncated
+      })
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        const next = appendBounded(chunk, stderr, stderrBytes, stderrTruncated)
+        stderr = next.text
+        stderrBytes = next.bytes
+        stderrTruncated = next.truncated
+      })
+      child.on('error', (err: NodeJS.ErrnoException) => {
+        finish({
+          ok: false,
+          code: null,
+          stdout: stdout.trim(),
+          stderr: stderr.trim(),
+          spawnErrorCode: err.code,
+          error: err.message
+        })
+      })
+      child.on('close', (code) => {
+        finish({
+          ok: code === 0,
+          code,
+          stdout: stdout.trim(),
+          stderr: stderr.trim()
+        })
+      })
+    })
   }
 }
 
-export function parsePidRecord(rawText: string): PidRecord | null {
-  const trimmed = rawText.trim()
+const DEFAULT_RUNNER = new SubprocessRunner()
+
+function defaultPythonCommand(): string {
+  return process.platform === 'win32' ? 'python' : 'python3'
+}
+
+function isMissingPythonError(res: SubprocessResult): boolean {
+  if (res.spawnErrorCode === 'ENOENT') return true
+  const msg = `${res.error ?? ''} ${res.stderr}`.toLowerCase()
+  return (
+    msg.includes('enoent') ||
+    msg.includes('is not recognized as an internal or external command') ||
+    msg.includes('python was not found')
+  )
+}
+
+type PythonStopPayload = {
+  ok: boolean
+  stopped: boolean
+  lock_acquired?: boolean
+  error?: string | null
+  message?: string
+  worker?: { status?: string; pid?: number | null }
+  player?: { status?: string; pid?: number | null }
+}
+
+function parsePythonStopJson(rawStdout: string): PythonStopPayload | null {
+  const trimmed = rawStdout.trim()
   if (!trimmed) return null
   try {
     const parsed = JSON.parse(trimmed) as unknown
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>
-      const pid = typeof obj.pid === 'number' ? obj.pid : Number.NaN
-      if (Number.isInteger(pid) && pid > 0) {
-        return {
-          pid,
-          created_at: typeof obj.created_at === 'string' ? obj.created_at : String(obj.created_at ?? ''),
-          image: typeof obj.image === 'string' ? normalizeImageName(obj.image) : '',
-          token: typeof obj.token === 'string' ? obj.token : ''
-        }
-      }
-    }
-    if (typeof parsed === 'number' && Number.isInteger(parsed) && parsed > 0) {
-      return { pid: parsed, created_at: '', image: '', token: '' }
-    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const obj = parsed as Record<string, unknown>
+    if (typeof obj.ok !== 'boolean' || typeof obj.stopped !== 'boolean') return null
+    return obj as PythonStopPayload
   } catch {
-    // fallback to plain integer
+    return null
   }
-  const pid = Number.parseInt(trimmed, 10)
-  if (Number.isInteger(pid) && pid > 0 && String(pid) === trimmed) {
-    return { pid, created_at: '', image: '', token: '' }
-  }
-  return null
 }
 
-export function verifyProcessIdentity(
-  record: PidRecord,
-  liveInfo: ProcessInfo | null,
-  allowedImages: Set<string>
-): boolean {
-  if (!liveInfo) return false
-  const liveImage = normalizeImageName(liveInfo.image)
-  if (!liveImage || !allowedImages.has(liveImage)) return false
-  const expectedImage = normalizeImageName(record.image)
-  if (expectedImage && liveImage !== expectedImage) return false
-  if (record.created_at) {
-    if (!liveInfo.created_at || liveInfo.created_at !== record.created_at) return false
+export function createPythonVoiceControlAdapter(
+  runner: SubprocessRunner = DEFAULT_RUNNER,
+  pythonCmd: string = defaultPythonCommand()
+): VoiceControlAdapter {
+  const missingPythonMsg =
+    'Python 3 runtime not found on PATH. Install Python 3 and ensure "python" is available on PATH.'
+
+  return {
+    async stop({ voiceDir, stateDir, signal, timeoutMs = 10_000 }): Promise<StopPlaybackResult> {
+      const script = join(voiceDir, 'voice.py')
+      if (!existsSync(script)) {
+        return {
+          ok: false,
+          stopped: false,
+          kind: 'missing_script',
+          message: `Voice stop failed: voice.py not found at ${script}`
+        }
+      }
+
+      const res = await runner.run(pythonCmd, ['-B', script, 'stop', '--json'], {
+        timeoutMs,
+        stateDir,
+        signal
+      })
+
+      if (res.aborted) {
+        return {
+          ok: false,
+          stopped: false,
+          kind: 'aborted',
+          message: 'Voice stop cancelled.'
+        }
+      }
+
+      if (isMissingPythonError(res)) {
+        return {
+          ok: false,
+          stopped: false,
+          kind: 'missing_python',
+          message: missingPythonMsg
+        }
+      }
+
+      const payload = parsePythonStopJson(res.stdout)
+      if (!payload) {
+        // Older external voice.py lacking --json (returns plain text or unknown-flag usage).
+        if (
+          res.ok ||
+          res.stdout.toLowerCase().includes('stopped') ||
+          res.stdout.toLowerCase().includes('usage:') ||
+          res.stderr.toLowerCase().includes('unrecognized') ||
+          res.stderr.toLowerCase().includes('usage:')
+        ) {
+          return {
+            ok: false,
+            stopped: false,
+            kind: 'legacy_script',
+            message:
+              'External voice.py does not support structured stop (--json). Update your external voice scripts folder or clear "Voice scripts folder" in settings to use the bundled scripts.'
+          }
+        }
+        const detail =
+          res.stderr || res.error || res.stdout || `python exited with code ${res.code ?? 'unknown'}`
+        return {
+          ok: false,
+          stopped: false,
+          kind: 'error',
+          message: `Voice stop failed: ${detail}`
+        }
+      }
+
+      const workerStatus = payload.worker?.status
+      const playerStatus = payload.player?.status
+
+      if (!payload.ok || !res.ok) {
+        if (payload.error === 'lock_timeout' || payload.lock_acquired === false) {
+          return {
+            ok: false,
+            stopped: false,
+            kind: 'lock_timeout',
+            lockAcquired: false,
+            workerStatus,
+            playerStatus,
+            message:
+              'Could not stop voice playback: voice lock timed out. Another voice operation may still be running; try again.'
+          }
+        }
+        if (
+          payload.error === 'kill_failed' ||
+          workerStatus === 'kill_failed' ||
+          playerStatus === 'kill_failed'
+        ) {
+          return {
+            ok: false,
+            stopped: false,
+            kind: 'kill_failed',
+            lockAcquired: payload.lock_acquired ?? true,
+            workerStatus,
+            playerStatus,
+            message:
+              payload.message ||
+              'Voice stop failed: could not terminate active voice process; pidfile preserved.'
+          }
+        }
+        if (
+          payload.error === 'still_running' ||
+          workerStatus === 'still_running' ||
+          playerStatus === 'still_running'
+        ) {
+          return {
+            ok: false,
+            stopped: false,
+            kind: 'still_running',
+            lockAcquired: payload.lock_acquired ?? true,
+            workerStatus,
+            playerStatus,
+            message:
+              payload.message ||
+              'Voice stop incomplete: active voice process is still running; pidfile preserved.'
+          }
+        }
+        return {
+          ok: false,
+          stopped: false,
+          kind: 'error',
+          lockAcquired: payload.lock_acquired,
+          workerStatus,
+          playerStatus,
+          message: payload.message || `Voice stop failed (${payload.error ?? 'unknown error'}).`
+        }
+      }
+
+      if (payload.stopped) {
+        return {
+          ok: true,
+          stopped: true,
+          kind: 'stopped',
+          lockAcquired: true,
+          workerStatus,
+          playerStatus,
+          message: 'Stopped voice playback.'
+        }
+      }
+
+      if (workerStatus === 'indeterminate' || playerStatus === 'indeterminate') {
+        return {
+          ok: true,
+          stopped: false,
+          kind: 'indeterminate',
+          lockAcquired: true,
+          workerStatus,
+          playerStatus,
+          message: 'Could not verify active voice process; pidfiles preserved. Try Stop again.'
+        }
+      }
+
+      return {
+        ok: true,
+        stopped: false,
+        kind: 'not_running',
+        lockAcquired: true,
+        workerStatus,
+        playerStatus,
+        message: 'No active voice playback.'
+      }
+    },
+
+    async testVoice({ voiceDir, stateDir, signal, timeoutMs = 25_000 }): Promise<VoiceTestResult> {
+      const script = join(voiceDir, 'voice.py')
+      if (!existsSync(script)) {
+        const message = `Voice test failed: voice.py not found at ${script}`
+        return {
+          ok: false,
+          kind: 'missing_script',
+          code: null,
+          stdout: '',
+          stderr: '',
+          message
+        }
+      }
+
+      const res = await runner.run(pythonCmd, ['-B', script, 'test'], {
+        timeoutMs,
+        stateDir,
+        signal
+      })
+
+      if (res.aborted) {
+        return {
+          ok: false,
+          kind: 'aborted',
+          code: null,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          message: 'Voice test cancelled.',
+          error: res.error
+        }
+      }
+
+      if (isMissingPythonError(res)) {
+        return {
+          ok: false,
+          kind: 'missing_python',
+          code: null,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          message: `Voice test failed: ${missingPythonMsg}`,
+          error: res.error
+        }
+      }
+
+      if (res.timedOut) {
+        return {
+          ok: false,
+          kind: 'timeout',
+          code: null,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          message: `Voice test failed: ${res.error ?? `Timed out after ${timeoutMs}ms`}`,
+          error: res.error
+        }
+      }
+
+      if (!res.ok) {
+        const detail =
+          res.stderr || res.error || res.stdout || `python exited with code ${res.code ?? 'unknown'}`
+        return {
+          ok: false,
+          kind: 'error',
+          code: res.code,
+          stdout: res.stdout,
+          stderr: res.stderr,
+          message: `Voice test failed: ${detail}`,
+          error: res.error
+        }
+      }
+
+      return {
+        ok: true,
+        kind: 'ok',
+        code: res.code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        message: 'Playing test line'
+      }
+    }
+  }
+}
+
+export const DEFAULT_VOICE_CONTROL_ADAPTER: VoiceControlAdapter = createPythonVoiceControlAdapter()
+
+export async function stopPlayback(
+  voiceDir: string,
+  stateDir: string,
+  options?: { adapter?: VoiceControlAdapter; signal?: AbortSignal; timeoutMs?: number }
+): Promise<StopPlaybackResult> {
+  const adapter = options?.adapter ?? DEFAULT_VOICE_CONTROL_ADAPTER
+  return adapter.stop({
+    voiceDir,
+    stateDir,
+    signal: options?.signal,
+    timeoutMs: options?.timeoutMs
+  })
+}
+
+export async function runVoiceTest(
+  script: string,
+  timeoutMs = 25_000,
+  stateDir?: string,
+  signal?: AbortSignal
+): Promise<SubprocessResult> {
+  return DEFAULT_RUNNER.run(defaultPythonCommand(), ['-B', script, 'test'], {
+    timeoutMs,
+    stateDir,
+    signal
+  })
+}
+
+function resolveVoiceDirFromSettings(all: Record<string, unknown>): string {
+  const configured = all.voiceDir
+  return typeof configured === 'string' && configured.trim() ? configured.trim() : BUNDLED_VOICE_DIR
+}
+
+function resolveStateDirFromSettings(all: Record<string, unknown>): string {
+  const configured = all.voiceDir
+  return resolveEffectiveStateDir(typeof configured === 'string' ? configured.trim() : '')
+}
+
+function buildStateFromSettings(
+  all: Record<string, unknown>,
+  fallback: VoiceState = DEFAULT_STATE
+): VoiceState {
+  return {
+    enabled: typeof all.enabled === 'boolean' ? all.enabled : fallback.enabled,
+    voice:
+      typeof all.voice === 'string' && all.voice.trim()
+        ? resolveVoice(all.voice)
+        : resolveVoice(fallback.voice),
+    rate: isValidRate(all.rate) ? all.rate.trim() : sanitizeRate(fallback.rate),
+    mute_background:
+      typeof all.muteBackground === 'boolean' ? all.muteBackground : fallback.mute_background
+  }
+}
+
+function hasStatusBarUpdate(orca: OrcaWorkerApi): boolean {
+  const host = orca.host as { has?: (method: string) => boolean } | undefined
+  if (typeof host?.has === 'function') {
+    return host.has('statusBar.update')
   }
   return true
 }
 
-function runCommandCapture(
-  cmd: string,
-  args: string[],
-  timeoutMs = 3_000
-): Promise<{
-  ok: boolean
-  code: number | null
-  stdout: string
-  stderr: string
-  timedOut?: boolean
-  error?: string
-}> {
-  return new Promise((resolvePromise) => {
-    let stdout = ''
-    let stderr = ''
-    let settled = false
-    const finish = (res: {
-      ok: boolean
-      code: number | null
-      stdout: string
-      stderr: string
-      timedOut?: boolean
-      error?: string
-    }): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolvePromise(res)
-    }
-
-    let child
-    try {
-      child = spawn(cmd, args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true
-      })
-    } catch (err: unknown) {
-      finish({
-        ok: false,
-        code: null,
-        stdout: '',
-        stderr: '',
-        error: err instanceof Error ? err.message : String(err)
-      })
-      return
-    }
-
-    const timer = setTimeout(() => {
-      try {
-        child.kill()
-      } catch {
-        // ignore
-      }
-      finish({
-        ok: false,
-        code: null,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
-        timedOut: true,
-        error: `Timed out after ${timeoutMs}ms`
-      })
-    }, timeoutMs)
-
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      stdout += chunk.toString()
-    })
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      stderr += chunk.toString()
-    })
-    child.on('error', (err) => {
-      finish({
-        ok: false,
-        code: null,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
-        error: err.message
-      })
-    })
-    child.on('close', (code) => {
-      finish({
-        ok: code === 0,
-        code,
-        stdout: stdout.trim(),
-        stderr: stderr.trim()
-      })
-    })
-  })
-}
-
-export async function queryProcessStatus(
-  pid: number,
-  timeoutMs = 3_000
-): Promise<ProcessQueryStatus> {
-  if (!Number.isInteger(pid) || pid <= 0) return { status: 'not_found' }
-  if (process.platform === 'win32') {
-    const psCmd =
-      `try { $p=[System.Diagnostics.Process]::GetProcessById(${pid});` +
-      `"ALIVE|$($p.StartTime.ToFileTimeUtc())|$($p.ProcessName)" } ` +
-      `catch [System.ArgumentException] { "NOT_FOUND" } ` +
-      `catch { "ERROR|$($_.Exception.Message)" }`
-    const res = await runCommandCapture(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psCmd],
-      timeoutMs
-    )
-    if (res.timedOut) {
-      return { status: 'indeterminate', reason: res.error ?? `Timed out after ${timeoutMs}ms` }
-    }
-    if (!res.ok || !res.stdout) {
-      return { status: 'indeterminate', reason: res.error || res.stderr || 'powershell query failed' }
-    }
-    const line = res.stdout.split(/\r?\n/).pop()?.trim() ?? ''
-    if (line === 'NOT_FOUND') return { status: 'not_found' }
-    if (line.startsWith('ALIVE|')) {
-      const rest = line.slice('ALIVE|'.length)
-      const sep = rest.indexOf('|')
-      if (sep <= 0) return { status: 'indeterminate', reason: 'malformed process info' }
-      const createdAt = rest.slice(0, sep).trim()
-      const image = normalizeImageName(rest.slice(sep + 1))
-      if (!createdAt || !image) return { status: 'indeterminate', reason: 'incomplete process info' }
-      return { status: 'alive', info: { pid, created_at: createdAt, image } }
-    }
-    return { status: 'indeterminate', reason: line || 'unknown powershell query output' }
-  }
-
-  const res = await runCommandCapture('ps', ['-p', String(pid), '-o', 'lstart=,comm='], timeoutMs)
-  if (res.timedOut) {
-    return { status: 'indeterminate', reason: res.error ?? `Timed out after ${timeoutMs}ms` }
-  }
-  if (res.error) {
-    return { status: 'indeterminate', reason: res.error }
-  }
-  if (!res.ok || !res.stdout) {
-    try {
-      process.kill(pid, 0)
-      return { status: 'indeterminate', reason: 'process exists but ps failed' }
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code
-      if (code === 'ESRCH') return { status: 'not_found' }
-      return { status: 'indeterminate', reason: code ?? 'signal check failed' }
-    }
-  }
-  const parts = res.stdout.trim().split(/\s+/)
-  if (parts.length < 6) return { status: 'indeterminate', reason: 'malformed ps output' }
-  return {
-    status: 'alive',
-    info: {
-      pid,
-      created_at: parts.slice(0, 5).join(' '),
-      image: normalizeImageName(parts.slice(5).join(' '))
-    }
-  }
-}
-
-export async function getProcessInfo(pid: number): Promise<ProcessInfo | null> {
-  const result = await queryProcessStatus(pid)
-  return result.status === 'alive' ? result.info : null
-}
-
-export async function killProcessById(pid: number): Promise<boolean> {
-  if (!Number.isInteger(pid) || pid <= 0) return false
-  if (process.platform === 'win32') {
-    const res = await runCommandCapture('taskkill', ['/F', '/PID', String(pid)], 5_000)
-    return res.ok
-  }
-  try {
-    process.kill(pid, 'SIGKILL')
-    return true
-  } catch {
-    return false
-  }
-}
-
-async function defaultWaitForExit(
-  pid: number,
-  expectedCreatedAt: string,
-  queryStatus: (pid: number) => Promise<ProcessQueryStatus>
-): Promise<boolean> {
-  const deadline = Date.now() + KILL_WAIT_TIMEOUT_MS
-  while (Date.now() < deadline) {
-    const res = await queryStatus(pid)
-    if (res.status === 'not_found') return true
-    if (res.status === 'alive' && expectedCreatedAt && res.info.created_at !== expectedCreatedAt) {
-      return true
-    }
-    await sleepMs(30)
-  }
-  const finalStatus = await queryStatus(pid)
-  return finalStatus.status === 'not_found'
-}
-
-type ResolvedStopDeps = {
-  queryProcessStatus: (pid: number) => Promise<ProcessQueryStatus>
-  killProcess: (pid: number) => Promise<boolean>
-  waitForExit: (
-    pid: number,
-    expectedCreatedAt: string,
-    queryStatus: (pid: number) => Promise<ProcessQueryStatus>
-  ) => Promise<boolean>
-}
-
-async function stopPidFile(
-  pf: string,
-  allowedImages: Set<string>,
-  deps: ResolvedStopDeps
-): Promise<boolean> {
-  if (!existsSync(pf)) return false
-  let record: PidRecord | null = null
-  try {
-    record = parsePidRecord(readFileSync(pf, 'utf8'))
-  } catch {
-    record = null
-  }
-
-  if (!record) {
-    try {
-      unlinkSync(pf)
-    } catch {
-      // ignore
-    }
-    return false
-  }
-
-  const query = await deps.queryProcessStatus(record.pid)
-  if (query.status === 'not_found') {
-    try {
-      unlinkSync(pf)
-    } catch {
-      // ignore
-    }
-    return false
-  }
-
-  if (query.status === 'indeterminate') {
-    // Process verification timed out or failed: do NOT kill blindly and do NOT
-    // delete the pidfile so playback remains stoppable on retry.
-    return false
-  }
-
-  if (!verifyProcessIdentity(record, query.info, allowedImages)) {
-    // PID was reused by a different process; never kill blindly.
-    try {
-      unlinkSync(pf)
-    } catch {
-      // ignore
-    }
-    return false
-  }
-
-  const killed = await deps.killProcess(record.pid)
-  if (!killed) {
-    return false
-  }
-
-  const exited = await deps.waitForExit(record.pid, query.info.created_at, deps.queryProcessStatus)
-  if (exited) {
-    try {
-      unlinkSync(pf)
-    } catch {
-      // ignore
-    }
-  }
-  return killed
-}
-
-export async function stopPlayback(
-  stateDir: string,
-  deps?: StopPlaybackDeps
-): Promise<boolean> {
-  const resolvedQuery: (pid: number) => Promise<ProcessQueryStatus> =
-    deps?.queryProcessStatus ??
-    (deps?.getProcessInfo
-      ? async (pid: number) => {
-          const info = await deps.getProcessInfo!(pid)
-          return info ? { status: 'alive', info } : { status: 'not_found' }
-        }
-      : queryProcessStatus)
-
-  const resolvedDeps: ResolvedStopDeps = {
-    queryProcessStatus: resolvedQuery,
-    killProcess: deps?.killProcess ?? killProcessById,
-    waitForExit: deps?.waitForExit ?? defaultWaitForExit
-  }
-
-  return withVoiceLock(stateDir, async () => {
-    // Stop prefetch worker first so it cannot spawn another ffplay group mid-stop.
-    const stoppedWorker = await stopPidFile(
-      workerPidPath(stateDir),
-      WORKER_ALLOWED_IMAGES,
-      resolvedDeps
-    )
-    const stoppedPlayer = await stopPidFile(
-      pidPath(stateDir),
-      PLAYER_ALLOWED_IMAGES,
-      resolvedDeps
-    )
-    return stoppedWorker || stoppedPlayer
-  })
-}
-
-export function shortVoiceLabel(voice: string): string {
-  const resolved = resolveVoice(voice)
-  const last = resolved.split('-').pop() ?? resolved
-  return last.replace(/(?:Multilingual)?Neural$/i, '')
-}
-
-type VoiceTestResult = {
-  ok: boolean
-  code: number | null
-  stdout: string
-  stderr: string
-  error?: string
-}
-
-export function runVoiceTest(
-  script: string,
-  timeoutMs = 25_000,
-  stateDir?: string
-): Promise<VoiceTestResult> {
-  return new Promise((resolve) => {
-    let stdout = ''
-    let stderr = ''
-    let settled = false
-
-    const pythonCmd = process.platform === 'win32' ? 'python' : 'python3'
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      PYTHONDONTWRITEBYTECODE: '1'
-    }
-    if (stateDir) {
-      env.NEM_VOICE_STATE_DIR = stateDir
-    }
-
-    const finish = (result: VoiceTestResult): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve(result)
-    }
-
-    let child
-    try {
-      child = spawn(pythonCmd, ['-B', script, 'test'], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        env
-      })
-    } catch (err: unknown) {
-      finish({
-        ok: false,
-        code: null,
-        stdout: '',
-        stderr: '',
-        error: err instanceof Error ? err.message : String(err)
-      })
-      return
-    }
-
-    const timer = setTimeout(() => {
-      try {
-        child.kill()
-      } catch {
-        // ignore
-      }
-      finish({
-        ok: false,
-        code: null,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
-        error: `Timed out after ${timeoutMs}ms`
-      })
-    }, timeoutMs)
-
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      stdout += chunk.toString()
-    })
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      stderr += chunk.toString()
-    })
-    child.on('error', (err) => {
-      finish({
-        ok: false,
-        code: null,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
-        error: err.message
-      })
-    })
-    child.on('close', (code) => {
-      finish({
-        ok: code === 0,
-        code,
-        stdout: stdout.trim(),
-        stderr: stderr.trim()
-      })
-    })
-  })
-}
-
-async function getVoiceDir(orca: OrcaWorkerApi): Promise<string> {
-  const configured = await orca.settings.get('voiceDir')
-  return typeof configured === 'string' && configured.trim() ? configured.trim() : BUNDLED_VOICE_DIR
-}
-
-async function getStateDir(orca: OrcaWorkerApi): Promise<string> {
-  const configured = await orca.settings.get('voiceDir')
-  return resolveEffectiveStateDir(typeof configured === 'string' ? configured.trim() : '')
-}
-
 async function refreshStatusBar(orca: OrcaWorkerApi, state: VoiceState): Promise<void> {
+  if (!hasStatusBarUpdate(orca)) return
   const label = shortVoiceLabel(state.voice)
   await orca.host.call('statusBar.update', {
     id: 'nem-voice-toggle',
@@ -816,80 +897,349 @@ async function refreshStatusBar(orca: OrcaWorkerApi, state: VoiceState): Promise
   })
 }
 
-export async function syncFromSettings(orca: OrcaWorkerApi): Promise<VoiceState> {
-  const stateDir = await getStateDir(orca)
-  const diskResult = readVoiceStateStrict(stateDir)
+export async function syncFromSettings(
+  orca: OrcaWorkerApi,
+  adapter: VoiceControlAdapter = DEFAULT_VOICE_CONTROL_ADAPTER
+): Promise<VoiceState> {
+  const all = (await orca.settings.get()) as Record<string, unknown>
+  const voiceDir = resolveVoiceDirFromSettings(all)
+  const stateDir = resolveStateDirFromSettings(all)
+  const diskResult = await readVoiceStateStrict(stateDir)
   const disk = diskResult.readable ? diskResult.state : { ...DEFAULT_STATE }
-  const all = await orca.settings.get()
-  const next: VoiceState = {
-    enabled: typeof all.enabled === 'boolean' ? all.enabled : disk.enabled,
-    voice: typeof all.voice === 'string' && all.voice.trim() ? resolveVoice(all.voice) : disk.voice,
-    rate: isValidRate(all.rate) ? all.rate.trim() : sanitizeRate(disk.rate),
-    mute_background:
-      typeof all.muteBackground === 'boolean' ? all.muteBackground : disk.mute_background
+  const next = buildStateFromSettings(all, disk)
+  await writeVoiceState(stateDir, next)
+  if (!next.enabled) {
+    const stopRes = await adapter.stop({ voiceDir, stateDir })
+    if (!stopRes.ok) {
+      orca.log(stopRes.message)
+    }
   }
-  writeVoiceState(stateDir, next)
-  if (!next.enabled) await stopPlayback(stateDir)
   await refreshStatusBar(orca, next)
   return next
 }
 
-export default async function activate(orca: OrcaWorkerApi): Promise<void> {
-  let syncing = false
+export class VoicePluginController {
+  private readonly orca: OrcaWorkerApi
+  private readonly adapter: VoiceControlAdapter
+  private readonly writeState: (stateDir: string, state: VoiceState) => Promise<void>
+  private readonly disposables: Disposable[] = []
+  private readonly activeAborts = new Set<AbortController>()
+  private queueTail: Promise<void> = Promise.resolve()
+  private queuedSyncPromise: Promise<VoiceState> | null = null
+  private lastState: VoiceState = { ...DEFAULT_STATE }
+  private lastStateDir: string | null = null
+  private lastVoiceDir: string | null = null
+  private disposed = false
 
-  // P1-7: Sync Orca settings to .voice-state immediately on activation.
-  await syncFromSettings(orca)
+  constructor(
+    orca: OrcaWorkerApi,
+    adapter: VoiceControlAdapter = DEFAULT_VOICE_CONTROL_ADAPTER,
+    options?: VoicePluginControllerOptions
+  ) {
+    this.orca = orca
+    this.adapter = adapter
+    this.writeState = options?.writeStateFn ?? ((dir, st) => writeVoiceState(dir, st))
+  }
 
-  orca.settings.onDidChange(() => {
-    if (syncing) return
-    void syncFromSettings(orca).catch((err) => orca.log(`settings sync error: ${String(err)}`))
-  })
+  private trackDisposable(disposable: Disposable | void): void {
+    if (disposable && typeof disposable.dispose === 'function') {
+      this.disposables.push(disposable)
+    }
+  }
 
-  orca.commands.register('nem-voice.toggle', async () => {
-    const stateDir = await getStateDir(orca)
-    const current = readVoiceState(stateDir)
-    const next: VoiceState = { ...current, enabled: !current.enabled }
-    writeVoiceState(stateDir, next)
-    if (!next.enabled) await stopPlayback(stateDir)
-    syncing = true
+  private abortAllActive(): void {
+    for (const ac of [...this.activeAborts]) {
+      try {
+        ac.abort()
+      } catch {
+        // ignore abort errors
+      }
+    }
+    this.activeAborts.clear()
+  }
+
+  private async runWithAbort<T>(
+    parentSignal: AbortSignal | undefined,
+    fn: (signal: AbortSignal) => Promise<T>
+  ): Promise<T> {
+    const ac = new AbortController()
+    this.activeAborts.add(ac)
+
+    const onParentAbort = (): void => {
+      ac.abort()
+    }
+
+    if (this.disposed || parentSignal?.aborted) {
+      ac.abort()
+    } else if (parentSignal) {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
+
     try {
-      await orca.settings.set('enabled', next.enabled)
+      return await fn(ac.signal)
     } finally {
-      syncing = false
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort)
+      }
+      this.activeAborts.delete(ac)
     }
-    await refreshStatusBar(orca, next)
-    return next.enabled
-      ? `Nem Voice ON (${next.voice} @ ${next.rate})`
-      : 'Nem Voice OFF'
-  })
+  }
 
-  orca.commands.register('nem-voice.stop', async () => {
-    const stateDir = await getStateDir(orca)
-    const stopped = await stopPlayback(stateDir)
-    return stopped ? 'Stopped voice playback.' : 'No active voice playback.'
-  })
+  private enqueueExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.queueTail
+    const next = prev.then(fn, fn)
+    this.queueTail = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
 
-  orca.commands.register('nem-voice.test', async () => {
-    const voiceDir = await getVoiceDir(orca)
-    const stateDir = await getStateDir(orca)
-    const state = readVoiceState(stateDir)
-    const script = join(voiceDir, 'voice.py')
-    if (!existsSync(script)) {
-      const msg = `Voice test failed: voice.py not found at ${script}`
-      orca.log(msg)
-      return msg
+  private async stopPreviousDirIfChanged(
+    nextVoiceDir: string,
+    nextStateDir: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const prevStateDir = this.lastStateDir
+    const prevVoiceDir = this.lastVoiceDir
+    if (prevStateDir && prevStateDir !== nextStateDir) {
+      const res = await this.runWithAbort(signal, (activeSignal) =>
+        this.adapter.stop({
+          voiceDir: prevVoiceDir ?? BUNDLED_VOICE_DIR,
+          stateDir: prevStateDir,
+          signal: activeSignal
+        })
+      )
+      if (!res.ok) {
+        this.orca.log(res.message)
+      }
     }
-    const result = await runVoiceTest(script, 25_000, stateDir)
+    this.lastStateDir = nextStateDir
+    this.lastVoiceDir = nextVoiceDir
+  }
+
+  private async performSync(): Promise<VoiceState> {
+    if (this.disposed) return { ...this.lastState }
+    const all = (await this.orca.settings.get()) as Record<string, unknown>
+    const voiceDir = resolveVoiceDirFromSettings(all)
+    const stateDir = resolveStateDirFromSettings(all)
+
+    await this.stopPreviousDirIfChanged(voiceDir, stateDir)
+
+    const diskResult = await readVoiceStateStrict(stateDir)
+    const disk = diskResult.readable ? diskResult.state : { ...DEFAULT_STATE }
+    const next = buildStateFromSettings(all, disk)
+
+    await this.writeState(stateDir, next)
+    this.lastState = next
+    if (!next.enabled) {
+      this.abortAllActive()
+      const stopRes = await this.runWithAbort(undefined, (signal) =>
+        this.adapter.stop({ voiceDir, stateDir, signal })
+      )
+      if (!stopRes.ok) {
+        this.orca.log(stopRes.message)
+      }
+    }
+    if (!this.disposed) {
+      await refreshStatusBar(this.orca, next)
+    }
+    return next
+  }
+
+  enqueueSync(): Promise<VoiceState> {
+    if (this.disposed) {
+      return Promise.resolve({ ...this.lastState })
+    }
+    if (this.queuedSyncPromise) {
+      return this.queuedSyncPromise
+    }
+
+    const syncPromise = this.enqueueExclusive(async () => {
+      if (this.queuedSyncPromise === syncPromise) {
+        this.queuedSyncPromise = null
+      }
+      return this.performSync()
+    })
+    this.queuedSyncPromise = syncPromise
+    return syncPromise
+  }
+
+  async flushSync(): Promise<VoiceState> {
+    let prev: Promise<void> | null = null
+    while (prev !== this.queueTail) {
+      prev = this.queueTail
+      await prev
+    }
+    return { ...this.lastState }
+  }
+
+  private handleToggle(context?: CommandContext): Promise<string> {
+    return this.enqueueExclusive(async () => {
+      const all = (await this.orca.settings.get()) as Record<string, unknown>
+      const voiceDir = resolveVoiceDirFromSettings(all)
+      const stateDir = resolveStateDirFromSettings(all)
+      await this.stopPreviousDirIfChanged(voiceDir, stateDir, context?.signal)
+
+      // Authoritative toggle reads host settings rather than risking stale/corrupt disk state.
+      const current = buildStateFromSettings(all, DEFAULT_STATE)
+      const next: VoiceState = { ...current, enabled: !current.enabled }
+      await this.writeState(stateDir, next)
+      this.lastState = next
+      if (!next.enabled) {
+        this.abortAllActive()
+        const stopRes = await this.runWithAbort(context?.signal, (signal) =>
+          this.adapter.stop({ voiceDir, stateDir, signal })
+        )
+        if (!stopRes.ok) {
+          this.orca.log(stopRes.message)
+        }
+      }
+
+      await this.orca.settings.set('enabled', next.enabled)
+
+      if (!this.disposed) {
+        await refreshStatusBar(this.orca, next)
+        // Schedule one coalesced reconciliation pass to pick up any concurrent setting edits.
+        void this.enqueueSync().catch((err) =>
+          this.orca.log(`settings sync error: ${String(err)}`)
+        )
+      }
+      return next.enabled ? `Nem Voice ON (${next.voice} @ ${next.rate})` : 'Nem Voice OFF'
+    })
+  }
+
+  private async handleStop(context?: CommandContext): Promise<string> {
+    const all = (await this.orca.settings.get()) as Record<string, unknown>
+    const voiceDir = resolveVoiceDirFromSettings(all)
+    const stateDir = resolveStateDirFromSettings(all)
+    this.abortAllActive()
+    const res = await this.runWithAbort(context?.signal, (signal) =>
+      this.adapter.stop({ voiceDir, stateDir, signal })
+    )
+    if (!res.ok) {
+      this.orca.log(res.message)
+    }
+    return res.message
+  }
+
+  private async handleTest(context?: CommandContext): Promise<string> {
+    const all = (await this.orca.settings.get()) as Record<string, unknown>
+    const voiceDir = resolveVoiceDirFromSettings(all)
+    const stateDir = resolveStateDirFromSettings(all)
+    this.lastVoiceDir = voiceDir
+    this.lastStateDir = stateDir
+    const state = buildStateFromSettings(all, DEFAULT_STATE)
+    const result = await this.runWithAbort(context?.signal, (signal) =>
+      this.adapter.testVoice({
+        voiceDir,
+        stateDir,
+        signal,
+        timeoutMs: 25_000
+      })
+    )
+    if (result.kind === 'aborted' && !this.disposed) {
+      // Stop active child playback (ffplay) with a fresh unaborted signal after test cancellation.
+      const stopRes = await this.adapter.stop({
+        voiceDir,
+        stateDir,
+        timeoutMs: 5_000
+      })
+      if (!stopRes.ok) {
+        this.orca.log(stopRes.message)
+      }
+    }
     if (!result.ok) {
-      const detail =
-        result.stderr ||
-        result.error ||
-        result.stdout ||
-        `python exited with code ${result.code ?? 'unknown'}`
-      const msg = `Voice test failed: ${detail}`
-      orca.log(msg)
-      return msg
+      this.orca.log(result.message)
+      return result.message
     }
     return `Playing test line (${state.voice} @ ${state.rate})`
-  })
+  }
+
+  async activate(): Promise<void> {
+    // Sync Orca settings to .voice-state on activation; log without blocking command registration.
+    try {
+      await this.enqueueSync()
+    } catch (err) {
+      this.orca.log(`initial settings sync error: ${String(err)}`)
+    }
+
+    this.trackDisposable(
+      this.orca.settings.onDidChange(() => {
+        if (this.disposed) return
+        void this.enqueueSync().catch((err) =>
+          this.orca.log(`settings sync error: ${String(err)}`)
+        )
+      })
+    )
+
+    this.trackDisposable(
+      this.orca.commands.register('nem-voice.toggle', (_args, context) =>
+        this.handleToggle(context)
+      )
+    )
+
+    this.trackDisposable(
+      this.orca.commands.register('nem-voice.stop', (_args, context) => this.handleStop(context))
+    )
+
+    this.trackDisposable(
+      this.orca.commands.register('nem-voice.test', (_args, context) => this.handleTest(context))
+    )
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    this.queuedSyncPromise = null
+
+    for (const d of this.disposables.splice(0, this.disposables.length)) {
+      try {
+        d.dispose()
+      } catch {
+        // ignore disposable errors during teardown
+      }
+    }
+
+    this.abortAllActive()
+    await this.flushSync().catch(() => undefined)
+
+    if (this.lastStateDir) {
+      try {
+        const stopRes = await this.adapter.stop({
+          voiceDir: this.lastVoiceDir ?? BUNDLED_VOICE_DIR,
+          stateDir: this.lastStateDir,
+          timeoutMs: 5_000
+        })
+        if (!stopRes.ok) {
+          this.orca.log(stopRes.message)
+        }
+      } catch (err) {
+        this.orca.log(`deactivate stop error: ${String(err)}`)
+      }
+    }
+  }
+}
+
+let activeController: VoicePluginController | null = null
+
+export default async function activate(
+  orca: OrcaWorkerApi,
+  adapter: VoiceControlAdapter = DEFAULT_VOICE_CONTROL_ADAPTER
+): Promise<void> {
+  if (activeController) {
+    await activeController.dispose()
+    activeController = null
+  }
+  const controller = new VoicePluginController(orca, adapter)
+  activeController = controller
+  await controller.activate()
+}
+
+export async function deactivate(): Promise<void> {
+  const controller = activeController
+  activeController = null
+  if (controller) {
+    await controller.dispose()
+  }
 }

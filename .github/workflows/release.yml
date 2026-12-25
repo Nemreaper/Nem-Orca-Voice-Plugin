@@ -36,180 +36,14 @@ jobs:
         id: meta
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import re
-
-          manifest_path = pathlib.Path("orca-plugin.json")
-          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-          for field in ("id", "publisher", "name", "version", "icon", "license", "main", "execution"):
-              val = manifest.get(field)
-              if not isinstance(val, str) or not val.strip():
-                  raise SystemExit(f"Missing or invalid required orca-plugin.json field: {field}")
-
-          cover = manifest.get("cover")
-          if not isinstance(cover, dict) or not isinstance(cover.get("path"), str) or not cover["path"].strip():
-              raise SystemExit("orca-plugin.json 'cover' must be an object with a non-empty 'path'")
-
-          for rel in (manifest["icon"], cover["path"], manifest["main"]):
-              if not pathlib.Path(rel).is_file():
-                  raise SystemExit(f"Manifest references missing file: {rel}")
-
-          semver_re = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?"
-          version = manifest["version"].strip()
-          if not re.fullmatch(semver_re, version):
-              raise SystemExit(f"Invalid SemVer version in orca-plugin.json: {version!r}")
-
-          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
-          ref_name = os.environ.get("GITHUB_REF_NAME", "")
-          if ref_type == "tag":
-              if not re.fullmatch(rf"^v{semver_re}$", ref_name):
-                  raise SystemExit(f"Invalid SemVer release tag: {ref_name!r}")
-              tag_version = ref_name[1:]
-              if tag_version != version:
-                  raise SystemExit(
-                      f"Tag '{ref_name}' (version '{tag_version}') does not match "
-                      f"orca-plugin.json version '{version}'"
-                  )
-
-          zip_name = f"Nem-Orca-Voice-Plugin-v{version}.zip"
-          zip_path = f"dist/{zip_name}"
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"version={version}\n")
-              out.write(f"zip_name={zip_name}\n")
-              out.write(f"zip_path={zip_path}\n")
-          print(f"Validated manifest version {version} -> {zip_path}")
-          PY
+          python3 -B scripts/package_release.py --validate-only
 
       - name: Build and verify plugin release ZIP and SHA256SUMS.txt
-        env:
-          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
-          ZIP_PATH: ${{ steps.meta.outputs.zip_path }}
         run: |
           set -euo pipefail
-          mkdir -p dist
-          python3 - <<'PY'
-          import os
-          import pathlib
-          import zipfile
-
-          zip_path = pathlib.Path(os.environ["ZIP_PATH"])
-
-          files = [
-              pathlib.Path("orca-plugin.json"),
-              pathlib.Path("README.md"),
-              pathlib.Path("CHANGELOG.md"),
-              pathlib.Path("LICENSE"),
-          ]
-
-          for img in sorted(pathlib.Path("images").iterdir()):
-              if img.is_file() and not img.name.startswith("."):
-                  files.append(img)
-
-          for src in sorted(pathlib.Path("src").rglob("*.ts")):
-              if src.is_file() and not src.name.endswith(".test.ts") and not src.name.startswith("."):
-                  files.append(src)
-
-          for py in sorted(pathlib.Path("voice").iterdir()):
-              if (
-                  py.is_file()
-                  and py.suffix == ".py"
-                  and not py.name.startswith(".")
-                  and not py.name.startswith("test_")
-                  and not py.name.endswith("_test.py")
-                  and py.name != "__init__.py"
-              ):
-                  files.append(py)
-
-          missing_src = [str(p) for p in files if not p.is_file()]
-          if missing_src:
-              raise SystemExit(f"Missing expected source files: {missing_src}")
-
-          if zip_path.exists():
-              zip_path.unlink()
-
-          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-              for rel in sorted(files, key=lambda p: p.as_posix()):
-                  zf.write(rel, arcname=rel.as_posix())
-
-          required = {
-              "orca-plugin.json",
-              "README.md",
-              "CHANGELOG.md",
-              "LICENSE",
-              "images/icon.png",
-              "images/cover.png",
-              "src/worker.ts",
-              "voice/speak_response.py",
-              "voice/voice.py",
-              "voice/voice_sample.py",
-          }
-          forbidden_segments = {
-              ".git",
-              ".github",
-              ".claude",
-              ".agents",
-              ".codegraph",
-              ".orca",
-              "node_modules",
-              "__pycache__",
-              "dist",
-              "scripts",
-          }
-          forbidden_names = {
-              "orca-catalog.json",
-              "AGENTS.md",
-              "CLAUDE.md",
-              ".gitattributes",
-              ".gitignore",
-              "tsconfig.json",
-              ".voice-state",
-              ".voice-state.tmp",
-              ".voice-last-hash",
-              ".voice-play.pid",
-              ".voice-worker.pid",
-              ".voice-last-error.log",
-              ".voice.lock",
-              "__init__.py",
-          }
-
-          with zipfile.ZipFile(zip_path, "r") as zf:
-              bad_member = zf.testzip()
-              if bad_member is not None:
-                  raise SystemExit(f"Corrupt ZIP entry: {bad_member}")
-              names = sorted(zf.namelist())
-
-          name_set = set(names)
-          missing = sorted(required - name_set)
-          if missing:
-              raise SystemExit(f"Release ZIP missing required files: {missing}")
-
-          leaked = []
-          for name in names:
-              parts = pathlib.PurePosixPath(name).parts
-              if (
-                  any(seg in forbidden_segments for seg in parts)
-                  or parts[-1] in forbidden_names
-                  or parts[-1].endswith(".test.ts")
-                  or parts[-1].startswith("test_")
-                  or parts[-1].endswith("_test.py")
-              ):
-                  leaked.append(name)
-          if leaked:
-              raise SystemExit(f"Release ZIP contains forbidden dev/runtime files: {leaked}")
-
-          print(f"Verified release archive: {zip_path} ({len(names)} entries)")
-          for name in names:
-              print(f"  {name}")
-          PY
-
-          test -s "$ZIP_PATH"
+          python3 -B scripts/package_release.py --output-dir dist
           (
             cd dist
-            sha256sum "$ZIP_NAME" > SHA256SUMS.txt
             sha256sum -c SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
@@ -282,8 +116,8 @@ jobs:
           for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
             git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
             git checkout -B main origin/main
-            python3 scripts/update_orca_catalog.py --ref "$GITHUB_REF_NAME"
-            python3 scripts/update_orca_catalog.py --validate-only --ref "$GITHUB_REF_NAME"
+            python3 -B scripts/update_orca_catalog.py --ref "$GITHUB_REF_NAME"
+            python3 -B scripts/update_orca_catalog.py --validate-only --ref "$GITHUB_REF_NAME"
             if command -v orca >/dev/null 2>&1; then
               orca plugin validate orca-catalog.json
             fi

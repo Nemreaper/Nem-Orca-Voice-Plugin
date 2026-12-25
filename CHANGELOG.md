@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.0 — December 24, 2026
+
+- Standardized the default speech rate to `-5%` (`0.95x`) on `en-US-AndrewNeural` consistently across the plugin manifest, worker, bundled scripts, audition tool, and Hub voice scripts.
+- Reconciled the authoritative Hub voice pipeline up to full hardened parity and split `speak_response.py` into three global-free flat modules (`voice_runtime.py`, `voice_transcripts.py`, `voice_playback.py`) with single-pass reverse 64 KB tail transcript reading.
+- Fixed five live Python defects: daemon-thread stdin piping with timed `wait()` to prevent `ffplay` pipe deadlocks on Windows Python 3.11–3.14, unified `PlaybackSession` with thread-safe `SIGINT`/`SIGTERM` handling, locked deduplication with fail-closed lock timeouts (including undeletable stale locks), transient payloads isolated inside the per-user state directory with 5-minute orphan cleanup, and intra-word underscores preserved as spoken spaces.
+- Added `voice.py stop --json` as the single owner of locking, PID identity verification, and termination (surfacing `lock_timeout`, `still_running`, `kill_failed`, and `indeterminate` cleanly) and removed duplicated TypeScript OS/lock/PowerShell stop code.
+- Locked state-directory precedence identically in TypeScript and Python (`NEM_VOICE_STATE_DIR` with `~` expansion always wins over external `voiceDir`, and external folders are not misclassified by unrelated parent manifests).
+- Hardened the Orca worker lifecycle behind `VoicePluginController` with tracked disposables, async `deactivate()`, abort-safe test/stop cleanup (stopping `ffplay` on cancellation and deactivation), serialized coalescing settings sync and toggles, `statusBar.update` capability guard, and resilient activation.
+- Extracted release packaging into `scripts/package_release.py`, added cross-OS (`ubuntu-latest` + `windows-latest`) private development CI (excluded from the public mirror along with `/scripts/test_*.py`), tightened `tsconfig.json`, and updated documentation.
+
 ## v1.1.3 — December 24, 2026
 
 ### Migration: `local.nem-voice` → `nemreaper.nem-voice`

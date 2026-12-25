@@ -4,15 +4,12 @@
 Usage:
   python -B voice_sample.py                                          # curated shortlist
   python -B voice_sample.py en-US-AndrewNeural en-GB-ThomasNeural    # specific voices
-  python -B voice_sample.py --rate -15% en-US-AndrewNeural           # custom speech rate
+  python -B voice_sample.py --rate -5% en-US-AndrewNeural            # custom speech rate
 """
 import argparse
 import asyncio
-import os
 import pathlib
-import subprocess
 import sys
-import tempfile
 
 sys.dont_write_bytecode = True
 
@@ -20,9 +17,10 @@ HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import speak_response as sr
+import voice_playback as vp  # noqa: E402
+import voice_runtime as vr  # noqa: E402
 
-FFPLAY = sr.find_ffplay()
+FFPLAY = vr.find_ffplay()
 
 SHORTLIST = [
     "en-US-AndrewNeural",   # M, warm conversational
@@ -38,20 +36,30 @@ SENTENCE = (
 )
 
 
-def resolve_rate(rate=None):
+def resolve_rate(rate=None, *, store=None):
     if rate is not None:
-        if not sr.is_valid_rate(rate):
+        if not vr.is_valid_rate(rate):
             raise ValueError(
-                f"Invalid speech rate {rate!r}. Expected format like -10%, +0%, or +15%."
+                f"Invalid speech rate {rate!r}. Expected format like -5%, +0%, or +15%."
             )
         return rate.strip()
-    state = sr.load_state()
-    return sr.sanitize_rate(state.get("rate") or sr.DEFAULT_RATE)
+    active_store = store or vr.VoiceStateStore(vr.VoicePaths.from_script_dir(HERE))
+    state = active_store.load_state()
+    return vr.sanitize_rate(state.get("rate") or vr.DEFAULT_RATE)
 
 
-async def main(voices, rate=None):
-    ffplay = FFPLAY if FFPLAY is not None else sr.find_ffplay()
-    if not ffplay:
+async def main(
+    voices,
+    rate=None,
+    *,
+    ffplay=None,
+    communicate_factory=None,
+    play_fn=None,
+    store=None,
+    controller=None,
+):
+    resolved_ffplay = ffplay if ffplay is not None else (FFPLAY or vr.find_ffplay())
+    if not resolved_ffplay:
         print(
             "ERROR: ffplay not found on PATH or in WinGet FFmpeg packages. "
             "Install FFmpeg to audition voices.",
@@ -59,43 +67,48 @@ async def main(voices, rate=None):
         )
         return 1
 
-    try:
-        import edge_tts
-    except Exception as exc:
-        print(
-            f"ERROR: edge_tts import failed ({type(exc).__name__}: {exc}). "
-            "Install with: pip install edge-tts",
-            file=sys.stderr,
-        )
-        return 1
+    active_store = store or vr.VoiceStateStore(vr.VoicePaths.from_script_dir(HERE))
+    active_controller = controller or vr.ProcessController(active_store)
+
+    if communicate_factory is None:
+        edge_tts_mod, _err = vp.import_edge_tts(active_store)
+        if edge_tts_mod is None:
+            return 1
+        communicate_factory = edge_tts_mod.Communicate
 
     try:
-        use_rate = resolve_rate(rate)
+        use_rate = resolve_rate(rate, store=active_store)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    for v in voices:
-        resolved = sr.resolve_voice(v)
-        name = resolved.split("-")[-1].replace("MultilingualNeural", "").replace("Neural", "")
-        text = "Hi, I'm %s. %s" % (name, SENTENCE)
-        fd, path = tempfile.mkstemp(suffix=".mp3")
-        os.close(fd)
-        try:
-            await edge_tts.Communicate(text, resolved, rate=use_rate).save(path)
-            print("Now playing: %s (%s)" % (resolved, use_rate), flush=True)
-            subprocess.run(
-                [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", path],
-                check=False,
-                timeout=sr.FFPLAY_MIN_TIMEOUT_S,
-            )
-        except Exception as e:
-            print("[%s] failed: %s" % (resolved, e), file=sys.stderr)
-        finally:
+    session = vp.PlaybackSession(
+        active_store,
+        active_controller,
+        allow_disabled=True,
+        ffplay=resolved_ffplay,
+        communicate_factory=communicate_factory,
+        play_fn=play_fn,
+    )
+    try:
+        for v in voices:
+            resolved = vr.resolve_voice(v)
+            name = vr.short_voice_label(resolved)
+            text = f"Hi, I'm {name}. {SENTENCE}"
+            print(f"Now playing: {resolved} ({use_rate})", flush=True)
             try:
-                os.unlink(path)
-            except Exception:
-                pass
+                summary = await session.run_async(
+                    text, resolved, use_rate, write_error_log=False
+                )
+                if summary.get("stopped"):
+                    break
+                if summary.get("groups_played", 0) == 0 and summary.get("errors"):
+                    err = summary["errors"][0].get("error", "UnknownError")
+                    print(f"[{resolved}] failed: {err}", file=sys.stderr)
+            except Exception as exc:
+                print(f"[{resolved}] failed: {exc}", file=sys.stderr)
+    finally:
+        session.release()
     return 0
 
 
@@ -106,7 +119,7 @@ def parse_args(argv):
     parser.add_argument(
         "--rate",
         default=None,
-        help="Override speech rate delta (defaults to .voice-state rate or -10%%).",
+        help="Override speech rate delta (defaults to .voice-state rate or -5%%).",
     )
     parser.add_argument(
         "voices",

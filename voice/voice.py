@@ -2,13 +2,14 @@
 """Control Nem Voice readback across Claude Code, Antigravity (Orca), and Codex.
 
 Usage:
-  voice.py [on|off|toggle|stop|status|test]
+  voice.py [on|off|toggle|stop [--json]|status|test]
   voice.py voice <edge-tts-voice-name>   (e.g. en-US-AndrewNeural)
-  voice.py rate <delta>                  (e.g. -10%, +0%, +15%)
+  voice.py rate <delta>                  (e.g. -5%, +0%, +15%)
   voice.py mute-bg <on|off>              (mute background workers/automations)
 """
-import sys
+import json
 import pathlib
+import sys
 
 sys.dont_write_bytecode = True
 
@@ -16,16 +17,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import speak_response as sr
-
-
-def short_voice_label(voice):
-    last = (voice or sr.DEFAULT_VOICE).split("-")[-1]
-    for suffix in ("MultilingualNeural", "Neural"):
-        if last.endswith(suffix):
-            last = last[: -len(suffix)]
-            break
-    return last or "Voice"
+import speak_response as sr  # noqa: E402
+from voice_runtime import short_voice_label  # noqa: E402
 
 
 def main(argv=None):
@@ -40,20 +33,80 @@ def main(argv=None):
     elif cmd == "off":
         state["enabled"] = False
         sr.save_state(state)
-        sr.stop_previous()
+        res = sr.stop_playback_detailed()
+        if not res["ok"]:
+            print(f"ERROR: {res['message']}", file=sys.stderr)
+            sys.exit(2)
         print("Voice output is now OFF")
     elif cmd == "toggle":
         state["enabled"] = not state.get("enabled", True)
         sr.save_state(state)
         if not state["enabled"]:
-            sr.stop_previous()
+            res = sr.stop_playback_detailed()
+            if not res["ok"]:
+                print(f"ERROR: {res['message']}", file=sys.stderr)
+                sys.exit(2)
         print(
             f"Voice output is now {'ON' if state['enabled'] else 'OFF'} "
             f"({state['voice']} @ {state['rate']})"
         )
     elif cmd == "stop":
-        sr.stop_previous()
-        print("Stopped current voice playback.")
+        as_json = "--json" in args[1:]
+        timeout_s = sr.LOCK_TIMEOUT_S
+        if "--timeout" in args[1:]:
+            idx = args.index("--timeout")
+            if idx + 1 >= len(args):
+                err_msg = "ERROR: --timeout requires a numeric value in seconds."
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "stopped": False,
+                                "lock_acquired": False,
+                                "state_dir": str(sr.STATE_DIR),
+                                "worker": {"status": "skipped", "pid": None},
+                                "player": {"status": "skipped", "pid": None},
+                                "error": "invalid_argument",
+                                "message": err_msg,
+                            }
+                        )
+                    )
+                else:
+                    print(err_msg, file=sys.stderr)
+                sys.exit(1)
+            try:
+                timeout_s = float(args[idx + 1])
+            except ValueError:
+                err_msg = f"ERROR: Invalid --timeout value {args[idx + 1]!r}."
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "stopped": False,
+                                "lock_acquired": False,
+                                "state_dir": str(sr.STATE_DIR),
+                                "worker": {"status": "skipped", "pid": None},
+                                "player": {"status": "skipped", "pid": None},
+                                "error": "invalid_argument",
+                                "message": err_msg,
+                            }
+                        )
+                    )
+                else:
+                    print(err_msg, file=sys.stderr)
+                sys.exit(1)
+        res = sr.stop_playback_detailed(timeout_s=timeout_s)
+        if as_json:
+            print(json.dumps(res))
+            if not res["ok"]:
+                sys.exit(2)
+        else:
+            if not res["ok"]:
+                print(f"ERROR: {res['message']}", file=sys.stderr)
+                sys.exit(2)
+            print(res["message"])
     elif cmd == "voice" and len(args) >= 2:
         resolved = sr.resolve_voice(args[1])
         state["voice"] = resolved
@@ -67,7 +120,7 @@ def main(argv=None):
         if not sr.is_valid_rate(candidate):
             print(
                 f"ERROR: Invalid speech rate {args[1]!r}. "
-                "Expected format like -10%, +0%, or +15% (^[+-]\\d+%$).",
+                "Expected format like -5%, +0%, or +15% (^[+-]\\d+%$).",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -102,7 +155,7 @@ def main(argv=None):
         )
     else:
         print(
-            "Usage: voice.py [on|off|toggle|stop|status|test|voice <name>|rate <delta>|mute-bg <on|off>]"
+            "Usage: voice.py [on|off|toggle|stop [--json]|status|test|voice <name>|rate <delta>|mute-bg <on|off>]"
         )
 
 

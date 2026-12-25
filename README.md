@@ -5,14 +5,14 @@
 *Illustration of Nem Voice reading an Orca reply aloud, with its settings panel and status bar toggle.*
 
 Orca plugin that reads your AI agents' final replies aloud with Microsoft `edge-tts` Neural voices
-(default `en-US-AndrewNeural` at `-10%`). It adds a status bar toggle, hotkeys, and Orca Settings
+(default `en-US-AndrewNeural` at `-5%` / `0.95x`). It adds a status bar toggle, hotkeys, and Orca Settings
 controls, and bundles the Python voice scripts in `voice/`, so it works on its own.
 
 ## Requirements
 
-- Windows (the playback scripts use Windows process control).
+- **Windows playback control:** Detached worker spawning (`pythonw.exe`), `ffplay` WinGet auto-discovery, and native Win32 process-identity checks target Windows. Runtime state directory resolution is cross-platform (`%LOCALAPPDATA%\NemVoice` on Windows, `~/Library/Application Support/NemVoice` on macOS, `$XDG_STATE_HOME/NemVoice` or `~/.local/state/NemVoice` on Linux; `NEM_VOICE_STATE_DIR` always overrides both bundled and external folders).
 - Orca 1.4.300 or later.
-- Python 3 on `PATH` as `python`.
+- Python 3 on `PATH` as `python` (or `python3` on non-Windows).
 - `edge-tts`: `pip install edge-tts`
 - `ffplay` from FFmpeg for audio playback: `winget install Gyan.FFmpeg`, or any FFmpeg build with
   `ffplay` on `PATH`.
@@ -54,12 +54,14 @@ for Codex and Antigravity.
 
 The bundled scripts live inside Orca's install folder for the plugin, which changes on every
 update. When using the bundled scripts (empty **Voice scripts folder**), runtime state
-(`.voice-state`, PID files, lockfile, and error log) is stored outside the plugin in your per-user
-state directory (`%LOCALAPPDATA%\NemVoice` on Windows, `~/Library/Application Support/NemVoice` on
-macOS, `$XDG_STATE_HOME/NemVoice` or `~/.local/state/NemVoice` on Linux; overridable with
-`NEM_VOICE_STATE_DIR`) so the plugin tree is never modified. For a hook path that stays put, copy
-`voice/` to a fixed folder outside the plugin, set **Voice scripts folder** in the plugin settings
-to that external folder (state then lives beside those external scripts), and point the hook there.
+(`.voice-state`, `.voice-last-hash`, PID files, lockfile, transient worker payloads, and error log)
+is stored outside the plugin in your per-user state directory (`%LOCALAPPDATA%\NemVoice` on
+Windows, `~/Library/Application Support/NemVoice` on macOS, `$XDG_STATE_HOME/NemVoice` or
+`~/.local/state/NemVoice` on Linux) so the plugin tree is never modified. For a hook path that stays
+put, copy `voice/` to a fixed folder outside the plugin, set **Voice scripts folder** in the plugin
+settings to that external folder (state then lives beside those external scripts), and point the
+hook there. Setting `NEM_VOICE_STATE_DIR` overrides state location in both bundled and external
+modes so TypeScript and Python always agree on one state directory.
 
 ## Controls
 
@@ -79,4 +81,4 @@ to that external folder (state then lives beside those external scripts), and po
 
 **WoW Addons & Tools**:
 - [Nem: DPS Alerts](https://github.com/Nemreaper/NemDpsAlerts) · [Nem: Tank Alerts](https://github.com/Nemreaper/NemTankAlerts) · [Nem: Healer Alerts](https://github.com/Nemreaper/NemHealerAlerts) · [Nem: Pet Alerts](https://github.com/Nemreaper/NemPetAlerts) · [Nem: UI Swap](https://github.com/Nemreaper/NemUISwap)
-- [Nem WoW Keybinds](https://github.com/Nemreaper/Nem-WoW-Keybinds) · [Nem Sim Coach](https://github.com/Nemreaper/Nem-Sim-Coach) · [Nem PvP Coach](https://github.com/Nemreaper/Nem-PvP-Coach) · [Nem: Blitz Caller](https://github.com/Nemreaper/Nem-Blitz-Caller)
+- [Nem WoW Keybinds](https://github.com/Nemreaper/Nem-WoW-Keybinds) · [Nem WoW Forever Keybinds](https://github.com/Nemreaper/Nem-WoW-Forever-Keybinds) · [Nem Sim Coach](https://github.com/Nemreaper/Nem-Sim-Coach) · [Nem PvP Coach](https://github.com/Nemreaper/Nem-PvP-Coach) · [Nem: Blitz Caller](https://github.com/Nemreaper/Nem-Blitz-Caller)
