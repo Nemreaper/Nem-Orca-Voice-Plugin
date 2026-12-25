@@ -67,12 +67,13 @@ modes so TypeScript and Python always agree on one state directory.
 
 - **Status bar:** Click `Voice: Andrew` / `Voice: OFF` to toggle readback. Click `Stop TTS` to cut
   off active speech.
-- **Shortcuts:** `Ctrl+Alt+V` toggles readback. `Ctrl+Alt+X` stops active playback immediately.
+- **Shortcuts:** `Ctrl+Alt+V` (`Cmd+Alt+V` on macOS; `Mod+Alt+V`) toggles readback. `Ctrl+Alt+X`
+  (`Cmd+Alt+X` on macOS; `Mod+Alt+X`) stops active playback immediately.
 - **Settings → Plugins → Nem Voice:** Change voice (`en-US-AndrewNeural`, `Ava`, `Brian`, `Emma`,
   `Aria`, `Thomas`, `Libby`, `Natasha`), speech rate, background-worker muting, and the voice scripts
-  folder. Changes sync immediately to `.voice-state` in your per-user state directory.
-- **Command line:** `python -B voice/voice.py [on|off|toggle|stop|status|test]`. Run
-  `python -B voice/voice_sample.py` to audition voices.
+  folder. Changes sync immediately to `.voice-state` in your active state directory.
+- **Command line:** `python -B voice/voice.py [on|off|toggle|stop [--json] [--timeout <sec>]|status|test|voice <name>|rate <delta>|mute-bg <on|off>]`.
+  Run `python -B voice/voice_sample.py [--rate <delta>] [voices...]` to audition voices.
 
 ## More Nem projects
 
