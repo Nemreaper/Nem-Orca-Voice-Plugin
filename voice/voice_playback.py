@@ -3,6 +3,7 @@
 
 import asyncio
 import datetime
+import inspect
 import os
 import signal
 import subprocess
@@ -21,7 +22,8 @@ FIRST_GROUP_MAX_CHARS = vt.FIRST_GROUP_MAX_CHARS
 NEXT_GROUP_MAX_CHARS = vt.NEXT_GROUP_MAX_CHARS
 PREFETCH_AHEAD = 2
 PREFETCH_CONCURRENCY = 1
-GROUP_FETCH_TIMEOUT_S = 12.0
+CHUNK_IDLE_TIMEOUT_S = 10.0
+GROUP_FETCH_TIMEOUT_S = 20.0
 GROUP_MAX_RETRIES = 2
 GROUP_RETRY_BACKOFF_S = 0.6
 
@@ -74,6 +76,18 @@ def import_edge_tts(store=None):
         return None, msg
 
 
+def _factory_accepts_max_retries(factory):
+    """Return True if communicate_factory accepts a max_retries keyword argument."""
+    try:
+        sig = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if "max_retries" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 async def fetch_group_audio(
     text,
     voice,
@@ -81,14 +95,16 @@ async def fetch_group_audio(
     *,
     group_index=0,
     timeout_s=GROUP_FETCH_TIMEOUT_S,
+    chunk_idle_timeout_s=CHUNK_IDLE_TIMEOUT_S,
     max_retries=GROUP_MAX_RETRIES,
     backoff_s=GROUP_RETRY_BACKOFF_S,
     communicate_factory=None,
     stop_event=None,
     fallback_voice=vr.DEFAULT_VOICE,
 ):
-    """Fetch 100% of a sentence group's MP3 bytes with timeout, bounded retries,
-    and automatic fallback to DEFAULT_VOICE when a non-default voice yields zero audio.
+    """Fetch 100% of a sentence group's MP3 bytes with per-chunk idle timeout,
+    overall timeout cap, bounded retries, and automatic fallback to DEFAULT_VOICE
+    when a non-default voice yields zero audio.
     """
     if communicate_factory is None:
         import edge_tts
@@ -97,6 +113,10 @@ async def fetch_group_audio(
 
     safe_rate = vr.sanitize_rate(rate)
     t_start = time.perf_counter()
+    disable_inner_retries = _factory_accepts_max_retries(communicate_factory)
+    effective_idle_s = chunk_idle_timeout_s
+    if effective_idle_s is not None and timeout_s is not None:
+        effective_idle_s = min(float(effective_idle_s), float(timeout_s))
 
     async def _attempt_voice(target_voice):
         last_err = None
@@ -112,14 +132,39 @@ async def fetch_group_audio(
 
                 async def _collect():
                     buf = bytearray()
-                    comm = communicate_factory(text, target_voice, rate=safe_rate)
-                    async for chunk in comm.stream():
-                        if stop_event is not None and stop_event.is_set():
-                            raise asyncio.CancelledError()
-                        if chunk.get("type") == "audio":
-                            data = chunk.get("data")
-                            if data:
-                                buf.extend(data)
+                    if disable_inner_retries:
+                        comm = communicate_factory(
+                            text, target_voice, rate=safe_rate, max_retries=0
+                        )
+                    else:
+                        comm = communicate_factory(text, target_voice, rate=safe_rate)
+                    aiter = comm.stream().__aiter__()
+                    try:
+                        while True:
+                            if stop_event is not None and stop_event.is_set():
+                                raise asyncio.CancelledError()
+                            try:
+                                if effective_idle_s is not None and effective_idle_s > 0:
+                                    chunk = await asyncio.wait_for(
+                                        aiter.__anext__(), timeout=effective_idle_s
+                                    )
+                                else:
+                                    chunk = await aiter.__anext__()
+                            except StopAsyncIteration:
+                                break
+                            if stop_event is not None and stop_event.is_set():
+                                raise asyncio.CancelledError()
+                            if chunk.get("type") == "audio":
+                                data = chunk.get("data")
+                                if data:
+                                    buf.extend(data)
+                    finally:
+                        aclose = getattr(aiter, "aclose", None)
+                        if callable(aclose):
+                            try:
+                                await aclose()
+                            except Exception:
+                                pass
                     if not buf:
                         raise ValueError("EmptyAudio: no audio bytes received")
                     return bytes(buf)
@@ -358,6 +403,7 @@ async def synthesize_and_play(
     prefetch_ahead=PREFETCH_AHEAD,
     prefetch_concurrency=PREFETCH_CONCURRENCY,
     timeout_s=GROUP_FETCH_TIMEOUT_S,
+    chunk_idle_timeout_s=CHUNK_IDLE_TIMEOUT_S,
     max_retries=GROUP_MAX_RETRIES,
     backoff_s=GROUP_RETRY_BACKOFF_S,
     write_error_log=True,
@@ -398,6 +444,7 @@ async def synthesize_and_play(
                 safe_rate,
                 group_index=idx,
                 timeout_s=timeout_s,
+                chunk_idle_timeout_s=chunk_idle_timeout_s,
                 max_retries=max_retries,
                 backoff_s=backoff_s,
                 communicate_factory=communicate_factory,
@@ -405,9 +452,8 @@ async def synthesize_and_play(
                 fallback_voice=fallback_voice,
             )
 
-    def _schedule_up_to(current_idx):
-        limit = min(len(groups), current_idx + max(1, int(prefetch_ahead)) + 1)
-        for j in range(current_idx, limit):
+    def _ensure_scheduled(start_idx, end_idx):
+        for j in range(start_idx, min(len(groups), end_idx)):
             if j not in tasks and not stop_event.is_set():
                 tasks[j] = asyncio.create_task(_bounded_fetch(j, groups[j], active_voice))
 
@@ -423,12 +469,11 @@ async def synthesize_and_play(
     fallback_used = False
 
     try:
-        _schedule_up_to(0)
         for idx in range(len(groups)):
             if stop_event.is_set():
                 stopped = True
                 break
-            _schedule_up_to(idx)
+            _ensure_scheduled(idx, idx + 1)
             try:
                 audio, meta = await tasks[idx]
             except asyncio.CancelledError:
@@ -449,7 +494,8 @@ async def synthesize_and_play(
                 stopped = True
                 break
 
-            _schedule_up_to(idx + 1)
+            # Prefetch Group N+1 only after Group N finishes synthesizing and enters playback.
+            _ensure_scheduled(idx + 1, idx + 1 + max(1, int(prefetch_ahead)))
 
             now = time.perf_counter()
             if first_sound_s is None:

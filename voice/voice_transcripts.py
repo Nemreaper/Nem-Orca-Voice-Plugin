@@ -9,11 +9,18 @@ import sys
 sys.dont_write_bytecode = True
 
 TAIL_CHUNK_BYTES = 65536
-FIRST_GROUP_MAX_CHARS = 160
-NEXT_GROUP_MAX_CHARS = 260
+FIRST_GROUP_MAX_CHARS = 240
+NEXT_GROUP_MAX_CHARS = 320
 
 _FENCE = re.compile(r"```.*?```", re.DOTALL)
 _TILDE = re.compile(r"~~~.*?~~~", re.DOTALL)
+_NUMBERED_BOT_ROLES = (
+    r"Director|Strategist|Designer|Architect|Developer|Auditor|Publisher|Assistant"
+)
+_NUMBERED_BOT_NAME_RE = re.compile(rf"\b([1-9]\d?)\.[ \t]+({_NUMBERED_BOT_ROLES})\b")
+_LINE_START_NUMBER_RE = re.compile(r"^\d+\.$")
+_TRAILING_BOT_NUM_RE = re.compile(r"(?:^|\s)[1-9]\d?\.$")
+_LEADING_BOT_ROLE_RE = re.compile(rf"^(?:{_NUMBERED_BOT_ROLES})\b")
 _ABBREV_RE = re.compile(
     r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|No|Fig|Eq|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.$",
     re.IGNORECASE,
@@ -45,7 +52,9 @@ def to_prose(md):
     t = re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", t)
     t = re.sub(r"(?m)^\s*>\s?", "", t)
     t = re.sub(r"(?m)^\s*[-*+]\s+", "", t)
-    t = re.sub(r"(?m)^\s*\d+\.\s+", "", t)
+    # Normalize bare numbered bot names (e.g. 2. Strategist -> 2 Strategist) before list stripping.
+    t = _NUMBERED_BOT_NAME_RE.sub(r"\1 \2", t)
+    t = re.sub(r"(?m)^[ \t]*\d+\.[ \t]+", "", t)
     # Preserve intra-word underscores as spoken spaces before stripping markdown emphasis.
     t = re.sub(r"(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])", " ", t)
     t = re.sub(r"[*_~#>]{1,3}", "", t)
@@ -70,7 +79,14 @@ def _split_sentences(text):
             part = part.strip()
             if not part:
                 continue
-            if merged and _ABBREV_RE.search(merged[-1]):
+            if merged and (
+                _ABBREV_RE.search(merged[-1])
+                or _LINE_START_NUMBER_RE.fullmatch(merged[-1])
+                or (
+                    _TRAILING_BOT_NUM_RE.search(merged[-1])
+                    and _LEADING_BOT_ROLE_RE.match(part)
+                )
+            ):
                 merged[-1] = f"{merged[-1]} {part}"
             else:
                 merged.append(part)
@@ -143,18 +159,15 @@ def split_into_groups(
 
     groups = []
     cur = ""
-    cur_sentences = 0
 
     for sent in sentences:
         is_first = len(groups) == 0
         limit = first_max if is_first else next_max
-        max_sents = 1 if is_first else 2
 
         if len(sent) > limit:
             if cur:
                 groups.append(cur)
                 cur = ""
-                cur_sentences = 0
                 is_first = len(groups) == 0
                 limit = first_max if is_first else next_max
             pieces = _split_long_piece(sent, limit)
@@ -168,14 +181,11 @@ def split_into_groups(
 
         if not cur:
             cur = sent
-            cur_sentences = 1
-        elif cur_sentences < max_sents and len(cur) + 1 + len(sent) <= limit:
+        elif len(cur) + 1 + len(sent) <= limit:
             cur = f"{cur} {sent}"
-            cur_sentences += 1
         else:
             groups.append(cur)
             cur = sent
-            cur_sentences = 1
 
     if cur:
         groups.append(cur)

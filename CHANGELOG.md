@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.2 — December 25, 2026
+
+- Eliminated the ~15-second inter-sentence pause during `edge-tts` readback:
+  - Disabled `edge_tts.Communicate`'s nested inner retry loop (`max_retries=0` when supported) so retries are owned cleanly by `fetch_group_audio` without 3x3 retry amplification.
+  - Added a per-chunk idle timeout (`CHUNK_IDLE_TIMEOUT_S = 10.0`) alongside `GROUP_FETCH_TIMEOUT_S = 20.0` so stalled WebSocket streams fail fast while active long-group synthesis completes cleanly.
+  - Removed the artificial 1-sentence / 2-sentence cap in `split_into_groups()` with bounded `240` / `320` character group caps (`FIRST_GROUP_MAX_CHARS = 240`, `NEXT_GROUP_MAX_CHARS = 320`) and post-synthesis prefetch scheduling, keeping normal replies in a single WebSocket and overlapping lookahead prefetch cleanly on long replies.
+- Fixed mid-phrase sentence splitting on numbered bot names (`1. Director` through `8. Assistant`, both bare and backtick-wrapped) and list markers in `voice/voice_transcripts.py` without breaking decimals (`1.2.1`, `12.1.7`, `0.95`, `3.5`) or genuine sentence boundaries.
+- Added regression tests covering numbered bot names, single-group normal replies, `max_retries=0` forwarding, per-chunk idle timeouts, and concurrent lookahead prefetch during blocking `ffplay` playback.
+
 ## v1.2.1 — December 25, 2026
 
 - Hardened Windows subprocess launching across the voice pipeline to eliminate console/terminal window flashes via a shared `windows_hidden_subprocess_kwargs()` helper (`CREATE_NO_WINDOW` plus `STARTUPINFO` `STARTF_USESHOWWINDOW` / `SW_HIDE`):
