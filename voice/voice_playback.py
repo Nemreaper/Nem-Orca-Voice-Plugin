@@ -14,8 +14,8 @@ import uuid
 
 sys.dont_write_bytecode = True
 
-import voice_runtime as vr
-import voice_transcripts as vt
+import voice_runtime as vr  # noqa: E402
+import voice_transcripts as vt  # noqa: E402
 
 # Sentence-group buffering & prefetch tuning
 FIRST_GROUP_MAX_CHARS = vt.FIRST_GROUP_MAX_CHARS

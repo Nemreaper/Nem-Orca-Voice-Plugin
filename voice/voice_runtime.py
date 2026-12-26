@@ -396,6 +396,8 @@ def _get_process_info_posix(pid):
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            check=False,
             timeout=3,
         )
         if proc.returncode != 0:
@@ -711,24 +713,25 @@ class VoiceStateStore:
         """Sweep stale payloads and write a transient worker payload inside state_dir."""
         self.paths.state_dir.mkdir(parents=True, exist_ok=True)
         self.sweep_orphan_payloads()
-        tf = tempfile.NamedTemporaryFile(
-            "w",
-            prefix=".voice-payload-",
-            suffix=".txt",
-            dir=str(self.paths.state_dir),
-            delete=False,
-            encoding="utf-8",
-        )
-        tmp_path = tf.name
+        tmp_path = None
         try:
-            with tf:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                prefix=".voice-payload-",
+                suffix=".txt",
+                dir=str(self.paths.state_dir),
+                delete=False,
+                encoding="utf-8",
+            ) as tf:
+                tmp_path = tf.name
                 tf.write(prose)
             return tmp_path
         except Exception:
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
             raise
 
 
@@ -813,14 +816,15 @@ class ProcessController:
     def _default_kill(self, pid):
         if os.name == "nt":
             try:
-                subprocess.run(
+                proc = subprocess.run(
                     ["taskkill", "/F", "/PID", str(pid)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5,
+                    check=False,
                     **windows_hidden_subprocess_kwargs(),
                 )
-                return True
+                return proc.returncode == 0
             except Exception:
                 return False
         try:
@@ -884,6 +888,19 @@ class ProcessController:
 
         kill_fn = self._kill_fn or self._default_kill
         if not kill_fn(pid):
+            recheck_status, recheck_live = self.query_status(pid)
+            expected_created = str(live.get("created_at") or "")
+            if recheck_status == "not_found" or (
+                recheck_status == "alive"
+                and isinstance(recheck_live, dict)
+                and expected_created
+                and str(recheck_live.get("created_at") or "") != expected_created
+            ):
+                try:
+                    target.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return {"status": "stopped", "pid": pid}
             return {"status": "kill_failed", "pid": pid}
 
         exited = self.wait_process_exit(pid, expected_created_at=str(live.get("created_at") or ""))

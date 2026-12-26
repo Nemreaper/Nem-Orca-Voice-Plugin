@@ -55,10 +55,12 @@ FORBIDDEN_SEGMENTS = frozenset(
         ".scratch",
         ".factory",
         ".pytest_cache",
+        ".ruff_cache",
         "node_modules",
         "__pycache__",
         "dist",
         "scripts",
+        "types",
     }
 )
 
@@ -69,7 +71,9 @@ FORBIDDEN_NAMES = frozenset(
         "CLAUDE.md",
         ".gitattributes",
         ".gitignore",
+        "pyproject.toml",
         "tsconfig.json",
+        "tsconfig.ci.json",
         ".voice-state",
         ".voice-state.tmp",
         ".voice-last-hash",

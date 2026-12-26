@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.2.3 — December 25, 2026
+
+- Added strict runtime validation for nested `PythonStopPayload` fields and fixed a `SubprocessRunner` synchronous-throw temporal dead zone bug in `src/worker.ts`.
+- Hardened Windows `taskkill` exit-code handling and already-exited process re-query race safety, plus Python resource hygiene (`SIM115`) in the voice backend.
+
 ## v1.2.2 — December 25, 2026
 
 - Eliminated the ~15-second inter-sentence pause during `edge-tts` readback:

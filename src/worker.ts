@@ -433,10 +433,15 @@ export class SubprocessRunner {
         }
       }
 
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let onAbort: (() => void) | undefined
+
       const finish = (result: SubprocessResult): void => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
+        if (timer !== undefined) {
+          clearTimeout(timer)
+        }
         if (signal && onAbort) {
           signal.removeEventListener('abort', onAbort)
         }
@@ -472,7 +477,7 @@ export class SubprocessRunner {
         }
       }
 
-      const onAbort = (): void => {
+      onAbort = (): void => {
         killChild()
         finish({
           ok: false,
@@ -488,7 +493,7 @@ export class SubprocessRunner {
         signal.addEventListener('abort', onAbort, { once: true })
       }
 
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         killChild()
         finish({
           ok: false,
@@ -550,17 +555,52 @@ function isMissingPythonError(res: SubprocessResult): boolean {
   )
 }
 
+type PythonStopProcessStatus = {
+  status?: string
+  pid?: number | null
+}
+
 type PythonStopPayload = {
   ok: boolean
   stopped: boolean
   lock_acquired?: boolean
   error?: string | null
   message?: string
-  worker?: { status?: string; pid?: number | null }
-  player?: { status?: string; pid?: number | null }
+  worker?: PythonStopProcessStatus
+  player?: PythonStopProcessStatus
 }
 
-function parsePythonStopJson(rawStdout: string): PythonStopPayload | null {
+function parsePythonStopProcessStatus(value: unknown): PythonStopProcessStatus | undefined | null {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const obj = value as Record<string, unknown>
+  const parsed: PythonStopProcessStatus = {}
+  if (obj.status !== undefined) {
+    if (typeof obj.status !== 'string') return null
+    parsed.status = obj.status
+  }
+  if (obj.pid !== undefined) {
+    if (obj.pid !== null && (typeof obj.pid !== 'number' || !Number.isInteger(obj.pid))) {
+      return null
+    }
+    parsed.pid = obj.pid
+  }
+  return parsed
+}
+
+function looksLikeJsonOutput(rawStdout: string): boolean {
+  const trimmed = rawStdout.trim()
+  if (!trimmed) return false
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return true
+  try {
+    JSON.parse(trimmed)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function parsePythonStopJson(rawStdout: string): PythonStopPayload | null {
   const trimmed = rawStdout.trim()
   if (!trimmed) return null
   try {
@@ -568,7 +608,34 @@ function parsePythonStopJson(rawStdout: string): PythonStopPayload | null {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
     const obj = parsed as Record<string, unknown>
     if (typeof obj.ok !== 'boolean' || typeof obj.stopped !== 'boolean') return null
-    return obj as PythonStopPayload
+
+    const result: PythonStopPayload = {
+      ok: obj.ok,
+      stopped: obj.stopped
+    }
+
+    if (obj.lock_acquired !== undefined) {
+      if (typeof obj.lock_acquired !== 'boolean') return null
+      result.lock_acquired = obj.lock_acquired
+    }
+    if (obj.error !== undefined) {
+      if (obj.error !== null && typeof obj.error !== 'string') return null
+      result.error = obj.error
+    }
+    if (obj.message !== undefined) {
+      if (typeof obj.message !== 'string') return null
+      result.message = obj.message
+    }
+
+    const worker = parsePythonStopProcessStatus(obj.worker)
+    if (worker === null) return null
+    if (worker !== undefined) result.worker = worker
+
+    const player = parsePythonStopProcessStatus(obj.player)
+    if (player === null) return null
+    if (player !== undefined) result.player = player
+
+    return result
   } catch {
     return null
   }
@@ -619,6 +686,14 @@ export function createPythonVoiceControlAdapter(
 
       const payload = parsePythonStopJson(res.stdout)
       if (!payload) {
+        if (looksLikeJsonOutput(res.stdout)) {
+          return {
+            ok: false,
+            stopped: false,
+            kind: 'error',
+            message: 'Voice stop failed: malformed JSON payload from voice.py.'
+          }
+        }
         // Older external voice.py lacking --json (returns plain text or unknown-flag usage).
         if (
           res.ok ||

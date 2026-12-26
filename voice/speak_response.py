@@ -146,14 +146,15 @@ def _build_runtime():
     def _kill(pid):
         if os.name == "nt":
             try:
-                subprocess.run(
+                proc = subprocess.run(
                     ["taskkill", "/F", "/PID", str(pid)],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5,
+                    check=False,
                     **vr.windows_hidden_subprocess_kwargs(),
                 )
-                return True
+                return proc.returncode == 0
             except Exception:
                 return False
         try:
