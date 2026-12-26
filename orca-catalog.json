@@ -18,6 +18,65 @@
       ],
       "releases": [
         {
+          "version": "1.2.3",
+          "commit": "d6c1ddcac351bfa0687be10a22bc1313251865ef",
+          "contentHash": "ecfcd4292830698fc09dfc6d9693d672ca79c516e87c50eb07a39b8879f7a1a8",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.300",
+          "name": "Nem Voice",
+          "contributes": [
+            {
+              "kind": "commands",
+              "name": "Nem Voice: Toggle Readback"
+            },
+            {
+              "kind": "commands",
+              "name": "Nem Voice: Stop Speaking Now"
+            },
+            {
+              "kind": "commands",
+              "name": "Nem Voice: Test Current Voice"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Mod+Alt+V",
+              "detail": "nem-voice.toggle"
+            },
+            {
+              "kind": "keybindings",
+              "name": "Mod+Alt+X",
+              "detail": "nem-voice.stop"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Voice: ON"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Stop TTS"
+            }
+          ],
+          "capabilities": [
+            "settings:own"
+          ],
+          "images": {
+            "icon": {
+              "path": "images/icon.png",
+              "alt": "Nem Voice",
+              "sha256": "6114a465b8574e967bbe3f05ac98c4037ed8cf2d00f32fef259663e722842b3a",
+              "width": 512,
+              "height": 512
+            },
+            "cover": {
+              "path": "images/cover.png",
+              "alt": "Illustrated Nem Voice cover: Orca chat reading a reply aloud, with the Nem Voice settings panel and status bar toggle",
+              "sha256": "2b5a33154e9259e865768ff6b08176aa03b79edd987d22909a7c7e1a2cfd3bb0",
+              "width": 1600,
+              "height": 1000
+            }
+          }
+        },
+        {
           "version": "1.2.2",
           "commit": "11f1cc3eeb185b9343ecb51484f66a9beb4e4cef",
           "contentHash": "b64cac73f0fefd9222c24b4e8809c2262cf62d2aae942175681fa69a6f4e7656",
